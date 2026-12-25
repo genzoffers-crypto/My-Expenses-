@@ -1,5 +1,11 @@
 import type { AIAction, AISettings, AppStateData, DraftEntry } from '../types';
 import { buildProviderChain, getProviderPreset } from './aiProviders';
+import {
+  chatGeminiDirect,
+  editDraftsGeminiDirect,
+  parseCaptureGeminiDirect,
+  testGeminiDirect,
+} from './geminiDirect';
 import { formatBsMonthYear, formatNumber, formatRupees, getTodayBS } from './bsCalendar';
 import { getStrings } from './i18n';
 import {
@@ -59,19 +65,7 @@ export async function testAIKey(settings: AISettings): Promise<{ ok: boolean; me
     }
     if (settings.provider === 'gemini') {
       const preset = getProviderPreset('gemini');
-      const res = await fetch('/api/gemini/test', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-gemini-api-key': settings.apiKey.trim(),
-        },
-        body: JSON.stringify({ model: (settings.model || preset.defaultModel).trim() }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
-      if (!res.ok || !data.ok) {
-        return { ok: false, message: data.message || `HTTP ${res.status}` };
-      }
-      return { ok: true, message: data.message || 'OK' };
+      return testGeminiDirect(settings.apiKey.trim(), (settings.model || preset.defaultModel).trim());
     }
     const preset = getProviderPreset(settings.provider);
     if (!settings.apiKey.trim()) {
@@ -119,70 +113,54 @@ export async function parseCaptureWithAI(params: {
   signal?: AbortSignal;
 }): Promise<CaptureAIResult> {
   const split = params.dataUrl ? splitDataUrl(params.dataUrl) : null;
-  const geminiKey = params.aiSettings?.provider === 'gemini'
-    ? params.aiSettings.apiKey.trim()
-    : params.aiSettings?.backupEnabled && params.aiSettings?.backupProvider === 'gemini'
-    ? (params.aiSettings.backupApiKey || '').trim()
+  const usingPrimaryGemini = params.aiSettings?.provider === 'gemini';
+  const usingBackupGemini =
+    !usingPrimaryGemini &&
+    Boolean(params.aiSettings?.backupEnabled && params.aiSettings?.backupProvider === 'gemini');
+  const geminiKey = usingPrimaryGemini
+    ? params.aiSettings!.apiKey.trim()
+    : usingBackupGemini
+    ? (params.aiSettings?.backupApiKey || '').trim()
     : '';
-  const selectedModel =
-    params.kind === 'voice'
+  const selectedModel = usingPrimaryGemini
+    ? params.kind === 'voice'
       ? params.aiSettings?.audioModel || params.aiSettings?.model || 'gemini-2.5-flash'
-      : params.aiSettings?.photoModel || params.aiSettings?.model || 'gemini-2.5-flash';
+      : params.aiSettings?.photoModel || params.aiSettings?.model || 'gemini-2.5-flash'
+    : params.kind === 'voice'
+    ? params.aiSettings?.backupAudioModel || params.aiSettings?.backupModel || 'gemini-2.5-flash'
+    : params.aiSettings?.backupPhotoModel || params.aiSettings?.backupModel || 'gemini-2.5-flash';
   if (!geminiKey) {
     return { entries: [], entry: null, reply: '', failed: true };
   }
-  try {
-    const res = await fetch('/api/gemini/parse-capture', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-gemini-api-key': geminiKey,
-      },
-      signal: params.signal,
-      body: JSON.stringify({
-        kind: params.kind,
-        model: selectedModel,
-        mimeType: split?.mimeType,
-        dataBase64: split?.base64,
-        text: params.text?.trim() || '',
-        lang: params.lang,
-        entryLang: params.entryLang || 'ne',
-        contextSummary: params.contextSummary || '',
-      }),
-    });
-    if (!res.ok) {
-      return { entries: [], entry: null, reply: '', failed: true };
-    }
-    const data = (await res.json()) as {
-      entries?: DraftEntry[];
-      entry?: DraftEntry | null;
-      reply?: string;
-      transcript?: string;
-      sawImage?: boolean;
-      sawAudio?: boolean;
-    };
-    const rawList = Array.isArray(data.entries)
-      ? data.entries
-      : data.entry
-      ? [data.entry]
-      : [];
-    const validEntries = rawList
-      .filter((e) => typeof e?.amount === 'number' && e.amount > 0)
-      .map((e, idx) => ({ ...e, draftId: `d_${Date.now()}_${idx}` }));
-    return {
-      entries: validEntries,
-      entry: validEntries[0] || null,
-      reply: data.reply || '',
-      transcript: data.transcript,
-      sawImage: Boolean(data.sawImage),
-      sawAudio: Boolean(data.sawAudio),
-    };
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      return { entries: [], entry: null, reply: '', aborted: true };
-    }
+  const data = await parseCaptureGeminiDirect({
+    apiKey: geminiKey,
+    model: selectedModel,
+    kind: params.kind,
+    mimeType: split?.mimeType,
+    dataBase64: split?.base64,
+    text: params.text?.trim() || '',
+    lang: params.lang,
+    entryLang: params.entryLang || 'ne',
+    contextSummary: params.contextSummary || '',
+    signal: params.signal,
+  });
+  if (data.aborted) {
+    return { entries: [], entry: null, reply: '', aborted: true };
+  }
+  if (!data.ok) {
     return { entries: [], entry: null, reply: '', failed: true };
   }
+  const validEntries = data.entries
+    .filter((e) => typeof e?.amount === 'number' && e.amount > 0)
+    .map((e, idx) => ({ ...e, draftId: `d_${Date.now()}_${idx}` }));
+  return {
+    entries: validEntries,
+    entry: validEntries[0] || null,
+    reply: data.reply || '',
+    transcript: data.transcript,
+    sawImage: Boolean(data.sawImage),
+    sawAudio: Boolean(data.sawAudio),
+  };
 }
 
 export async function editDraftsWithAI(params: {
@@ -192,53 +170,49 @@ export async function editDraftsWithAI(params: {
   entryLang?: 'ne' | 'hi' | 'en';
   aiSettings?: AISettings;
 }): Promise<{ ok: boolean; entries: DraftEntry[]; reply: string }> {
-  const geminiKey = params.aiSettings?.provider === 'gemini'
-    ? params.aiSettings.apiKey.trim()
-    : params.aiSettings?.backupEnabled && params.aiSettings?.backupProvider === 'gemini'
-    ? (params.aiSettings.backupApiKey || '').trim()
+  const usingPrimaryGemini = params.aiSettings?.provider === 'gemini';
+  const usingBackupGemini =
+    !usingPrimaryGemini &&
+    Boolean(params.aiSettings?.backupEnabled && params.aiSettings?.backupProvider === 'gemini');
+  const geminiKey = usingPrimaryGemini
+    ? params.aiSettings!.apiKey.trim()
+    : usingBackupGemini
+    ? (params.aiSettings?.backupApiKey || '').trim()
     : '';
+  const model = usingPrimaryGemini
+    ? params.aiSettings?.model || 'gemini-2.5-flash'
+    : params.aiSettings?.backupModel || 'gemini-2.5-flash';
   if (!geminiKey) {
     return { ok: false, entries: params.drafts, reply: '' };
   }
-  try {
-    const res = await fetch('/api/gemini/edit-drafts', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-gemini-api-key': geminiKey,
-      },
-      body: JSON.stringify({
-        model: params.aiSettings?.model || 'gemini-2.5-flash',
-        drafts: params.drafts.map((d) => ({
-          type: d.type || 'expense',
-          scope: d.scope || 'shop',
-          amount: d.amount || 0,
-          category: d.category || 'other',
-          note: d.note || '',
-          personName: d.personName || '',
-          costPrice: d.costPrice || 0,
-          quantity: d.quantity || 0,
-          confidence: d.confidence ?? 0.9,
-        })),
-        instruction: params.instruction.trim(),
-        lang: params.lang,
-        entryLang: params.entryLang || 'ne',
-      }),
-    });
-    if (!res.ok) {
-      return { ok: false, entries: params.drafts, reply: '' };
-    }
-    const data = (await res.json()) as { entries?: DraftEntry[]; reply?: string };
-    const receiptId = params.drafts.find((d) => d.receiptId)?.receiptId;
-    const next = (Array.isArray(data.entries) ? data.entries : []).map((e, idx) => ({
-      ...e,
-      draftId: `d_${Date.now()}_${idx}`,
-      receiptId: e.receiptId || receiptId,
-    }));
-    return { ok: true, entries: next, reply: data.reply || '' };
-  } catch {
+  const data = await editDraftsGeminiDirect({
+    apiKey: geminiKey,
+    model,
+    drafts: params.drafts.map((d) => ({
+      type: d.type || 'expense',
+      scope: d.scope || 'shop',
+      amount: d.amount || 0,
+      category: d.category || 'other',
+      note: d.note || '',
+      personName: d.personName || '',
+      costPrice: d.costPrice || 0,
+      quantity: d.quantity || 0,
+      confidence: d.confidence ?? 0.9,
+    })),
+    instruction: params.instruction.trim(),
+    lang: params.lang,
+    entryLang: params.entryLang || 'ne',
+  });
+  if (!data.ok) {
     return { ok: false, entries: params.drafts, reply: '' };
   }
+  const receiptId = params.drafts.find((d) => d.receiptId)?.receiptId;
+  const next = data.entries.map((e, idx) => ({
+    ...e,
+    draftId: `d_${Date.now()}_${idx}`,
+    receiptId: e.receiptId || receiptId,
+  }));
+  return { ok: true, entries: next, reply: data.reply || '' };
 }
 
 export interface KhataAIResult {
@@ -573,54 +547,39 @@ export async function runKhataAssistant(
       }
 
       if (target.provider === 'gemini') {
-        try {
-          const geminiModel = imageParts ? target.photoModel : target.model;
-          const res = await fetch('/api/gemini/chat', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-gemini-api-key': target.apiKey,
-            },
-            signal,
-            body: JSON.stringify({
-              model: geminiModel,
-              userText,
-              lang,
-              entryLang,
-              contextSummary,
-              history: recentHistory,
-              imageMimeType: imageParts?.mimeType,
-              imageBase64: imageParts?.base64,
-            }),
-          });
-          if (res.ok) {
-            const data = (await res.json()) as {
-              reply?: string;
-              entries?: DraftEntry[];
-              action?: AIAction;
-            };
-            const entries = (Array.isArray(data.entries) ? data.entries : [])
-              .filter((e) => typeof e?.amount === 'number' && e.amount > 0)
-              .map((e, idx) => ({
-                ...e,
-                draftId: `d_${Date.now()}_${idx}`,
-                receiptId: e.receiptId || media?.receiptId,
-              }));
-            return {
-              reply: data.reply || (entries.length > 0 ? s.foundEntries.replace('{n}', String(entries.length)) : 'OK'),
-              usedLocal: false,
-              usedProvider: target.label,
-              usedBackup: target.isBackup,
-              pendingEntries: entries.length > 0 ? entries : undefined,
-              pendingEntry: entries.length === 1 ? entries[0] : undefined,
-              action: data.action,
-            };
-          }
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') {
-            return { reply: s.aiStopped, usedLocal: true, aborted: true };
-          }
-          // Try next provider in failover chain
+        const geminiModel = imageParts ? target.photoModel : target.model;
+        const data = await chatGeminiDirect({
+          apiKey: target.apiKey,
+          model: geminiModel,
+          userText,
+          lang,
+          entryLang,
+          contextSummary,
+          history: recentHistory,
+          imageMimeType: imageParts?.mimeType,
+          imageBase64: imageParts?.base64,
+          signal,
+        });
+        if (data.aborted) {
+          return { reply: s.aiStopped, usedLocal: true, aborted: true };
+        }
+        if (data.ok) {
+          const entries = data.entries
+            .filter((e) => typeof e?.amount === 'number' && e.amount > 0)
+            .map((e, idx) => ({
+              ...e,
+              draftId: `d_${Date.now()}_${idx}`,
+              receiptId: e.receiptId || media?.receiptId,
+            }));
+          return {
+            reply: data.reply || (entries.length > 0 ? s.foundEntries.replace('{n}', String(entries.length)) : 'OK'),
+            usedLocal: false,
+            usedProvider: target.label,
+            usedBackup: target.isBackup,
+            pendingEntries: entries.length > 0 ? entries : undefined,
+            pendingEntry: entries.length === 1 ? entries[0] : undefined,
+            action: data.action,
+          };
         }
       } else {
         try {

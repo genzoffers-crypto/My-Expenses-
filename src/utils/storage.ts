@@ -78,7 +78,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     model: 'gemini-2.5-flash',
     photoModel: '',
     audioModel: '',
-    endpointUrl: '/api/gemini',
+    endpointUrl: 'https://generativelanguage.googleapis.com/v1beta',
     backupEnabled: false,
     backupProvider: 'openai',
     backupModel: 'gpt-4o-mini',
@@ -137,7 +137,18 @@ export function migrateState(raw: unknown): AppStateData {
   const settings: AppSettings = {
     ...DEFAULT_SETTINGS,
     ...(obj.settings || {}),
-    ai: { ...DEFAULT_SETTINGS.ai, ...(obj.settings?.ai || {}) },
+    ai: {
+      ...DEFAULT_SETTINGS.ai,
+      ...(obj.settings?.ai || {}),
+      endpointUrl:
+        obj.settings?.ai?.endpointUrl === '/api/gemini'
+          ? DEFAULT_SETTINGS.ai.endpointUrl
+          : obj.settings?.ai?.endpointUrl || DEFAULT_SETTINGS.ai.endpointUrl,
+      backupEndpointUrl:
+        obj.settings?.ai?.backupEndpointUrl === '/api/gemini'
+          ? DEFAULT_SETTINGS.ai.endpointUrl
+          : obj.settings?.ai?.backupEndpointUrl,
+    },
     queue: { ...DEFAULT_SETTINGS.queue, ...(obj.settings?.queue || {}) },
     reminders: { ...DEFAULT_SETTINGS.reminders, ...(obj.settings?.reminders || {}) },
   };

@@ -45,7 +45,7 @@ export const AI_PROVIDER_PRESETS: AIProviderPreset[] = [
       { id: 'gemini-1.5-pro', label: 'Gemini 1.5 Pro', capabilities: ['text', 'photo', 'audio'] },
       { id: 'gemini-1.5-flash', label: 'Gemini 1.5 Flash', capabilities: ['text', 'photo', 'audio'] },
     ],
-    defaultEndpoint: '/api/gemini',
+    defaultEndpoint: 'https://generativelanguage.googleapis.com/v1beta',
     requiresKey: true,
   },
   {

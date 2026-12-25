@@ -12,7 +12,7 @@ const baseAI: AISettings = {
   enabled: true,
   provider: 'gemini',
   apiKey: 'gm-test-key',
-  endpointUrl: '/api/gemini',
+  endpointUrl: 'https://generativelanguage.googleapis.com/v1beta',
   model: 'gemini-2.5-flash',
   photoModel: 'gemini-2.5-flash',
   audioModel: 'gemini-2.5-flash',
@@ -86,7 +86,7 @@ test('buildProviderChain skips backup missing API key and deduplicates identical
     backupProvider: 'gemini',
     backupModel: 'gemini-2.5-flash',
     backupApiKey: 'gm-test-key',
-    backupEndpointUrl: '/api/gemini',
+    backupEndpointUrl: 'https://generativelanguage.googleapis.com/v1beta',
   });
   assert.equal(dup.length, 1);
 });
@@ -101,7 +101,7 @@ test('buildProviderChain falls back to Gemini backup when primary key is missing
     backupProvider: 'gemini',
     backupModel: 'gemini-2.5-flash',
     backupApiKey: 'gm-backup-key',
-    backupEndpointUrl: '/api/gemini',
+    backupEndpointUrl: 'https://generativelanguage.googleapis.com/v1beta',
   });
   assert.equal(chain.length, 1);
   assert.equal(chain[0].provider, 'gemini');
