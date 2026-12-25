@@ -1,0 +1,192 @@
+{
+  "entities": {
+    "UserLedgerMeta": {
+      "title": "UserLedgerMeta",
+      "description": "Shopkeeper's private synced preferences, budgets, savings goals, recurring items, and quick templates. Excludes API keys and base64 image blobs.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the shop owner (immutable)."
+        },
+        "openingBalance": {
+          "type": "number",
+          "description": "Opening cash balance in whole Nepalese rupees."
+        },
+        "shopName": {
+          "type": "string",
+          "description": "Display name of the shop."
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Display name of the owner."
+        },
+        "shopPhone": {
+          "type": "string",
+          "description": "Optional shop contact phone."
+        },
+        "shopAddress": {
+          "type": "string",
+          "description": "Optional shop address."
+        },
+        "language": {
+          "type": "string",
+          "enum": ["ne", "hi", "en"]
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["dark", "light", "system"]
+        },
+        "largeText": {
+          "type": "boolean"
+        },
+        "budgetsJson": {
+          "type": "string",
+          "description": "Serialized JSON array of category budgets (bounded size)."
+        },
+        "goalsJson": {
+          "type": "string",
+          "description": "Serialized JSON array of savings goals (bounded size)."
+        },
+        "recurringJson": {
+          "type": "string",
+          "description": "Serialized JSON array of recurring items (bounded size)."
+        },
+        "templatesJson": {
+          "type": "string",
+          "description": "Serialized JSON array of quick templates (bounded size)."
+        },
+        "recycleBinJson": {
+          "type": "string",
+          "description": "Serialized JSON array of 30-day deleted entry records (bounded size)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "openingBalance", "language", "theme", "createdAt", "updatedAt"]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Single income, expense, or udhari transaction in the shopkeeper's private ledger. No base64 image blobs stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the shop owner (immutable)."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["income", "expense", "udhari_given", "udhari_taken", "udhari_repaid_in", "udhari_repaid_out"]
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["shop", "home"]
+        },
+        "amount": {
+          "type": "number",
+          "description": "Whole integer Nepalese rupees (1..100000000)."
+        },
+        "costPrice": {
+          "type": "number",
+          "description": "Optional integer cost price."
+        },
+        "quantity": {
+          "type": "number",
+          "description": "Optional positive integer quantity."
+        },
+        "note": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["stock", "rent", "utilities", "transport", "food", "salary", "packing", "other", "sales", "tailoring", "commission", "other_in"]
+        },
+        "personName": {
+          "type": "string"
+        },
+        "personPhone": {
+          "type": "string"
+        },
+        "dueDate": {
+          "type": "string",
+          "description": "Optional repayment due date YYYY-MM-DD."
+        },
+        "paymentMode": {
+          "type": "string",
+          "enum": ["cash", "qr", "wallet", "bank"]
+        },
+        "adDate": {
+          "type": "string",
+          "description": "Accounting date YYYY-MM-DD."
+        },
+        "bsYear": {
+          "type": "number"
+        },
+        "bsMonth": {
+          "type": "number"
+        },
+        "bsDay": {
+          "type": "number"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["manual", "voice", "camera", "upload", "ai", "recurring"]
+        },
+        "isDemo": {
+          "type": "boolean"
+        },
+        "entryCreatedAtMs": {
+          "type": "number"
+        },
+        "entryUpdatedAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "type",
+        "scope",
+        "amount",
+        "note",
+        "category",
+        "adDate",
+        "bsYear",
+        "bsMonth",
+        "bsDay",
+        "source",
+        "entryCreatedAtMs",
+        "entryUpdatedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/ledgerMeta/{metaId}": {
+      "schema": "UserLedgerMeta",
+      "description": "Owner-only synced ledger metadata and preferences (fixed doc id: state)."
+    },
+    "/users/{userId}/entries/{entryId}": {
+      "schema": "LedgerEntry",
+      "description": "Owner-only synced ledger entries (no binary/base64 blobs)."
+    }
+  }
+}

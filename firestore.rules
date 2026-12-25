@@ -1,0 +1,230 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Auth & Safety Helpers
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId;
+    }
+
+    function isValidDateStr(d) {
+      return d is string && d.size() == 10 && d.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidOptString(data, field, maxLen) {
+      return !(field in data)
+        || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptNonNegInt(data, field, maxVal) {
+      return !(field in data)
+        || (data[field] is int && data[field] >= 0 && data[field] <= maxVal);
+    }
+
+    function isValidLedgerMeta(data, userId) {
+      return data.keys().hasAll(['ownerId', 'openingBalance', 'language', 'theme', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId',
+          'openingBalance',
+          'shopName',
+          'ownerName',
+          'shopPhone',
+          'shopAddress',
+          'language',
+          'theme',
+          'largeText',
+          'budgetsJson',
+          'goalsJson',
+          'recurringJson',
+          'templatesJson',
+          'recycleBinJson',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && data.openingBalance is int && data.openingBalance >= 0 && data.openingBalance <= 100000000
+        && data.language in ['ne', 'hi', 'en']
+        && data.theme in ['dark', 'light', 'system']
+        && (!('largeText' in data) || data.largeText is bool)
+        && isValidOptString(data, 'shopName', 100)
+        && isValidOptString(data, 'ownerName', 100)
+        && isValidOptString(data, 'shopPhone', 32)
+        && isValidOptString(data, 'shopAddress', 160)
+        && isValidOptString(data, 'budgetsJson', 32000)
+        && isValidOptString(data, 'goalsJson', 32000)
+        && isValidOptString(data, 'recurringJson', 32000)
+        && isValidOptString(data, 'templatesJson', 32000)
+        && isValidOptString(data, 'recycleBinJson', 64000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLedgerEntry(data, userId, entryId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'type',
+          'scope',
+          'amount',
+          'note',
+          'category',
+          'adDate',
+          'bsYear',
+          'bsMonth',
+          'bsDay',
+          'source',
+          'entryCreatedAtMs',
+          'entryUpdatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'type',
+          'scope',
+          'amount',
+          'costPrice',
+          'quantity',
+          'note',
+          'category',
+          'personName',
+          'personPhone',
+          'dueDate',
+          'paymentMode',
+          'adDate',
+          'bsYear',
+          'bsMonth',
+          'bsDay',
+          'source',
+          'isDemo',
+          'entryCreatedAtMs',
+          'entryUpdatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string && data.id == entryId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId
+        && data.type in ['income', 'expense', 'udhari_given', 'udhari_taken', 'udhari_repaid_in', 'udhari_repaid_out']
+        && data.scope in ['shop', 'home']
+        && data.amount is int && data.amount >= 1 && data.amount <= 100000000
+        && isValidOptNonNegInt(data, 'costPrice', 100000000)
+        && (!('quantity' in data) || (data.quantity is int && data.quantity >= 1 && data.quantity <= 1000000))
+        && data.note is string && data.note.size() <= 200
+        && data.category in ['stock', 'rent', 'utilities', 'transport', 'food', 'salary', 'packing', 'other', 'sales', 'tailoring', 'commission', 'other_in']
+        && isValidOptString(data, 'personName', 100)
+        && isValidOptString(data, 'personPhone', 32)
+        && (!('dueDate' in data) || isValidDateStr(data.dueDate))
+        && (!('paymentMode' in data) || data.paymentMode in ['cash', 'qr', 'wallet', 'bank'])
+        && isValidDateStr(data.adDate)
+        && data.bsYear is int && data.bsYear >= 2070 && data.bsYear <= 2095
+        && data.bsMonth is int && data.bsMonth >= 1 && data.bsMonth <= 12
+        && data.bsDay is int && data.bsDay >= 1 && data.bsDay <= 32
+        && data.source in ['manual', 'voice', 'camera', 'upload', 'ai', 'recurring']
+        && (!('isDemo' in data) || data.isDemo is bool)
+        && data.entryCreatedAtMs is int && data.entryCreatedAtMs >= 0
+        && data.entryUpdatedAtMs is int && data.entryUpdatedAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Owner-isolated ledger metadata
+    match /users/{userId}/ledgerMeta/{metaId} {
+      allow get: if isOwner(userId) && metaId == 'state';
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && metaId == 'state'
+        && isValidLedgerMeta(request.resource.data, userId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && metaId == 'state'
+        && resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'openingBalance',
+          'shopName',
+          'ownerName',
+          'shopPhone',
+          'shopAddress',
+          'language',
+          'theme',
+          'largeText',
+          'budgetsJson',
+          'goalsJson',
+          'recurringJson',
+          'templatesJson',
+          'recycleBinJson',
+          'updatedAt'
+        ])
+        && isValidLedgerMeta(request.resource.data, userId);
+      allow delete: if isOwner(userId)
+        && metaId == 'state'
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    // Owner-isolated ledger entries
+    match /users/{userId}/entries/{entryId} {
+      allow get: if isOwner(userId) && isValidId(entryId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(entryId)
+        && isValidLedgerEntry(request.resource.data, userId, entryId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(entryId)
+        && resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'type',
+          'scope',
+          'amount',
+          'costPrice',
+          'quantity',
+          'note',
+          'category',
+          'personName',
+          'personPhone',
+          'dueDate',
+          'paymentMode',
+          'adDate',
+          'bsYear',
+          'bsMonth',
+          'bsDay',
+          'source',
+          'isDemo',
+          'entryUpdatedAtMs',
+          'updatedAt'
+        ])
+        && isValidLedgerEntry(request.resource.data, userId, entryId);
+      allow delete: if isOwner(userId)
+        && isValidId(entryId)
+        && resource.data.ownerId == request.auth.uid;
+    }
+  }
+}

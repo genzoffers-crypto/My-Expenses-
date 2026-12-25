@@ -1,0 +1,6 @@
+{
+  "name": "दुकान खाता — Dukaan Khata",
+  "description": "Offline-first Nepali shop ledger replacing the paper khata, with Bikram Sambat calendar, udhari tracking, voice/photo queue, insights, and local AI assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

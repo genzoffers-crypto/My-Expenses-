@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Dukaan Khata">
+  <rect width="512" height="512" fill="#163A2D" />
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Minimalist open ledger book silhouette -->
+    <path d="M126 146 L256 190 L386 146 L386 352 L256 396 L126 352 Z" stroke="#F6F8F7" stroke-width="26" />
+    <!-- Center spine -->
+    <path d="M256 190 L256 396" stroke="#F6F8F7" stroke-width="22" />
+    <!-- Subtle ruled accent lines on left page -->
+    <path d="M170 226 L218 242" stroke="#F6F8F7" stroke-width="18" stroke-opacity="0.72" />
+    <path d="M170 278 L218 294" stroke="#F6F8F7" stroke-width="18" stroke-opacity="0.72" />
+    <!-- Emerald upward check mark representing accurate growth -->
+    <path d="M294 276 L320 302 L362 246" stroke="#48C184" stroke-width="24" />
+  </g>
+</svg>
