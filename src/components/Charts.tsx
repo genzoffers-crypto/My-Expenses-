@@ -660,7 +660,7 @@ export function DailyBarsWithAvgChart({
       </div>
       <div className="flex items-center justify-between gap-2 text-[11.5px] font-medium text-[var(--text-muted)] tabular-nums pt-0.5">
         <span className="truncate">{startLabel}</span>
-        <span className="truncate">— {avgLabel}</span>
+        <span className="truncate">· {avgLabel}</span>
         <span className={`font-semibold shrink-0 ${endColor}`}>{endLabel}</span>
       </div>
     </div>

@@ -3,6 +3,7 @@ import { Camera, Copy, Eye, Repeat, Trash2, X } from 'lucide-react';
 import type {
   BookScope,
   CategoryId,
+  CustomBook,
   EntrySource,
   EntryType,
   Language,
@@ -17,6 +18,7 @@ import {
   formatBsShort,
   formatRupees,
   fromDevanagariDigits,
+  getActiveCurrencySymbol,
   getMonthDays,
   getTodayBS,
 } from '../utils/bsCalendar';
@@ -39,11 +41,14 @@ export function EntrySheet({
   lastEntry,
   templates = [],
   knownCustomers = [],
+  books,
+  defaultScope,
   lang,
   khataEntryLanguage,
   onSave,
   onDelete,
   onDuplicate,
+  requestCloseRef,
   onClose,
 }: {
   init: EntryDraftInit;
@@ -51,22 +56,32 @@ export function EntrySheet({
   lastEntry?: LedgerEntry;
   templates?: QuickTemplate[];
   knownCustomers?: Array<{ name: string; phone?: string }>;
+  books?: CustomBook[];
+  defaultScope?: BookScope;
   lang: Language;
   khataEntryLanguage?: Language;
   onSave: (data: Omit<LedgerEntry, 'id' | 'createdAt' | 'updatedAt'>, existingId?: string) => void;
   onDelete?: (entry: LedgerEntry) => void;
   onDuplicate?: (entry: LedgerEntry) => void;
+  requestCloseRef?: React.MutableRefObject<(() => boolean) | null>;
   onClose: () => void;
 }) {
   const s = getStrings(lang);
   const khataLang = khataEntryLanguage || lang;
   const ks = getStrings(khataLang);
+  const bookList: CustomBook[] =
+    books && books.length > 0
+      ? books
+      : [
+          { id: 'shop', name: s.shop, isDefault: true },
+          { id: 'home', name: s.homeScope },
+        ];
   const todayBs = getTodayBS();
   const base = init.entry || init.prefill;
   const aiFields = new Set(init.prefill?.aiFields || []);
 
   const [type, setType] = useState<EntryType>(base?.type || init.defaultType || 'income');
-  const [scope, setScope] = useState<BookScope>(base?.scope || 'shop');
+  const [scope, setScope] = useState<BookScope>(base?.scope || defaultScope || bookList[0]?.id || 'shop');
   const [amountStr, setAmountStr] = useState<string>(base?.amount ? String(base.amount) : '');
   const [costStr, setCostStr] = useState<string>(base?.costPrice !== undefined ? String(base.costPrice) : '');
   const [qtyStr, setQtyStr] = useState<string>(base?.quantity ? String(base.quantity) : '1');
@@ -93,17 +108,26 @@ export function EntrySheet({
     !init.isReviewMode &&
     Boolean(amountStr.trim() || note.trim() || personName.trim() || personPhone.trim() || receiptId);
 
-  const handleRequestClose = () => {
+  const handleRequestClose = (): boolean => {
     if (showReceiptFull) {
       setShowReceiptFull(false);
-      return;
+      return true;
     }
     if (isDirty && !showDiscardConfirm) {
       setShowDiscardConfirm(true);
-      return;
+      return true;
     }
     onClose();
+    return false;
   };
+
+  useEffect(() => {
+    if (!requestCloseRef) return;
+    requestCloseRef.current = handleRequestClose;
+    return () => {
+      requestCloseRef.current = null;
+    };
+  });
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -137,9 +161,10 @@ export function EntrySheet({
 
   const evalResult = evaluateAmountExpression(amountStr);
   const parsedAmount = evalResult.valid ? evalResult.amount : 0;
+  const primaryBookId = bookList[0]?.id || 'shop';
   const projectedBalance =
     currentCashBalance +
-    (scope === 'shop' && paymentMode === 'cash' ? getCashEffect({ type, amount: parsedAmount }) : 0);
+    (scope === primaryBookId && paymentMode === 'cash' ? getCashEffect({ type, amount: parsedAmount }) : 0);
 
   const handleTypeChange = (nextType: EntryType) => {
     setType(nextType);
@@ -397,22 +422,43 @@ export function EntrySheet({
             ))}
           </div>
 
-          {/* Shop / Home Switch */}
-          <div className={`flex items-center p-1 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] ${highlightIfAi('scope')}`}>
-            {(['shop', 'home'] as BookScope[]).map((sc) => (
-              <button
-                key={sc}
-                type="button"
-                onClick={() => setScope(sc)}
-                className={`flex-1 min-h-[40px] rounded-lg text-[14px] font-semibold transition-colors ${
-                  scope === sc
-                    ? 'bg-[#18181B] dark:bg-[#F4F4F6] text-white dark:text-[#111113]'
-                    : 'text-[var(--text-secondary)]'
-                }`}
-              >
-                {sc === 'shop' ? s.shop : s.homeScope}
-              </button>
-            ))}
+          {/* Book / Account Selector (segmented for 2 books, scrollable single-line row for 3+) */}
+          <div className={highlightIfAi('scope')}>
+            {bookList.length <= 2 ? (
+              <div className="flex items-center p-1 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)]">
+                {bookList.map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => setScope(b.id)}
+                    className={`flex-1 min-h-[40px] rounded-lg text-[14px] font-semibold whitespace-nowrap transition-colors ${
+                      scope === b.id
+                        ? 'bg-[#18181B] dark:bg-[#F4F4F6] text-white dark:text-[#111113]'
+                        : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {b.name}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+                {bookList.map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => setScope(b.id)}
+                    className={`min-h-[40px] px-4 rounded-xl text-[13.5px] font-semibold whitespace-nowrap shrink-0 border transition-colors ${
+                      scope === b.id
+                        ? 'bg-[#18181B] dark:bg-[#F4F4F6] text-white dark:text-[#111113] border-transparent'
+                        : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-hairline)]'
+                    }`}
+                  >
+                    {b.name}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Payment Mode Selector */}
@@ -440,7 +486,7 @@ export function EntrySheet({
           <div>
             <div className="flex items-center justify-between gap-2 mb-1.5">
               <label className="text-[13px] font-medium text-[var(--text-secondary)]" htmlFor="entry-amount">
-                {s.amount} (रु)
+                {s.amount} ({getActiveCurrencySymbol()})
               </label>
               {evalResult.isExpression && evalResult.valid ? (
                 <span className="text-[13px] font-bold text-[var(--accent-green)] tabular-nums">

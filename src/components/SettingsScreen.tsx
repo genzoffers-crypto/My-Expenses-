@@ -50,7 +50,8 @@ import { EXPENSE_CATEGORIES, INCOME_CATEGORIES } from '../types';
 import { usePWAInstall } from '../hooks/usePWA';
 import { testAIKey } from '../utils/aiClient';
 import { AI_PROVIDER_PRESETS, formatModelCapabilities, getModelsByCapability, getProviderPreset } from '../utils/aiProviders';
-import { formatNumber, formatRupees, getAccountingAdDate, getTodayBS } from '../utils/bsCalendar';
+import { addCustomBook, CURRENCY_PRESETS, getBooks, getCurrencyPreset, removeBook, renameBook } from '../utils/books';
+import { formatNumber, formatRupees, getAccountingAdDate, getTodayBS, setActiveCurrency } from '../utils/bsCalendar';
 import { getStrings } from '../utils/i18n';
 import { buildCsvFromEntries, getCashInHand, getTodayTotal } from '../utils/ledger';
 import { getDisplayShopName, localizeText } from '../utils/localizeText';
@@ -134,6 +135,9 @@ export function SettingsScreen({
   const [newTplLabel, setNewTplLabel] = useState('');
   const [newTplAmount, setNewTplAmount] = useState('');
   const [newTplType, setNewTplType] = useState<'income' | 'expense'>('income');
+  const [newBookName, setNewBookName] = useState('');
+  const currentBooks = getBooks(state.settings, lang);
+  const currentCurrency = getCurrencyPreset(state.settings.currencyCode);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const avatarInputRef = useRef<HTMLInputElement>(null);
@@ -249,6 +253,110 @@ export function SettingsScreen({
                       />
                     </label>
                   ))}
+                </div>
+
+                {/* Global Currency Selector */}
+                <div className="rounded-3xl card-clean p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-9 h-9 rounded-xl bg-[var(--bg-tile)] flex items-center justify-center shrink-0">
+                        <Globe className="w-4.5 h-4.5" strokeWidth={1.85} />
+                      </span>
+                      <span className="text-[15px] font-bold truncate">{s.currencyLabel}</span>
+                    </div>
+                    <select
+                      aria-label={s.currencyLabel}
+                      value={currentCurrency.code}
+                      onChange={(e) => {
+                        const preset = getCurrencyPreset(e.target.value);
+                        setActiveCurrency(preset.code, preset.symbol);
+                        onUpdateSettings({ currencyCode: preset.code, currencySymbol: preset.symbol });
+                      }}
+                      className="min-h-[42px] px-3 rounded-xl bg-[var(--bg-tile)] border border-[var(--border-hairline)] text-[14px] font-semibold text-[var(--text-primary)] cursor-pointer shrink-0"
+                    >
+                      {CURRENCY_PRESETS.map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {c.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* My Books / Accounts Manager (Unlimited customizable books) */}
+                <div className="rounded-3xl card-clean p-5 space-y-3.5">
+                  <div>
+                    <h3 className="text-[15.5px] font-bold text-[var(--text-primary)]">{s.booksTitle}</h3>
+                    <p className="text-[12.5px] text-[var(--text-secondary)] mt-0.5 leading-snug">{s.booksHint}</p>
+                  </div>
+
+                  <div className="space-y-2">
+                    {currentBooks.map((book) => (
+                      <div key={book.id} className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={book.name}
+                          aria-label={book.name}
+                          onChange={(e) => {
+                            const updated = renameBook(currentBooks, book.id, e.target.value);
+                            onUpdateSettings({ books: updated });
+                          }}
+                          className="flex-1 min-w-0 min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-tile)] border border-[var(--border-hairline)] text-[14.5px] font-medium text-[var(--text-primary)]"
+                        />
+                        {currentBooks.length > 1 && (
+                          <button
+                            type="button"
+                            aria-label={`${s.delete} ${book.name}`}
+                            onClick={() => {
+                              const res = removeBook(currentBooks, book.id);
+                              if (!res.ok) {
+                                onToast(s.minOneBookToast);
+                                return;
+                              }
+                              onUpdateSettings({ books: res.books });
+                              onToast(s.bookRemovedToast);
+                            }}
+                            className="w-11 h-11 rounded-xl bg-red-500/10 text-[var(--accent-red)] flex items-center justify-center shrink-0"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={newBookName}
+                      onChange={(e) => setNewBookName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key !== 'Enter') return;
+                        e.preventDefault();
+                        const res = addCustomBook(currentBooks, newBookName);
+                        if (!res.created) return;
+                        onUpdateSettings({ books: res.books });
+                        setNewBookName('');
+                        onToast(s.bookAddedToast);
+                      }}
+                      placeholder={s.newBookPlaceholder}
+                      className="flex-1 min-w-0 min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-tile)] border border-[var(--border-hairline)] text-[14.5px] text-[var(--text-primary)]"
+                    />
+                    <button
+                      type="button"
+                      disabled={!newBookName.trim()}
+                      onClick={() => {
+                        const res = addCustomBook(currentBooks, newBookName);
+                        if (!res.created) return;
+                        onUpdateSettings({ books: res.books });
+                        setNewBookName('');
+                        onToast(s.bookAddedToast);
+                      }}
+                      className="min-h-[44px] px-4 rounded-xl bg-[#18181B] dark:bg-[#F4F4F6] text-white dark:text-[#111113] text-[13.5px] font-semibold whitespace-nowrap shrink-0 disabled:opacity-35"
+                    >
+                      {s.addBookBtn}
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -1391,10 +1499,12 @@ export function SettingsScreen({
                     avatarUrl={state.settings.avatarDataUrl}
                     size="sm"
                   />
-                  <span className="text-[16px] font-medium truncate">{s.shopDetails}</span>
+                  <span className="text-[16px] font-medium truncate">{s.booksTitle}</span>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <span className="text-[13px] text-[var(--text-muted)] max-w-[110px] truncate">{getDisplayShopName(state.settings)}</span>
+                  <span className="text-[13px] text-[var(--text-muted)] max-w-[120px] truncate whitespace-nowrap">
+                    {currentCurrency.code} · {getDisplayShopName(state.settings)}
+                  </span>
                   <ChevronRight className="w-4 h-4 text-[var(--text-muted)]" />
                 </div>
               </button>

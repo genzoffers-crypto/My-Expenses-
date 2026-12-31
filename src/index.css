@@ -54,16 +54,16 @@
     color-scheme: dark;
   }
 
-  /* Optical compensation & stylish Mukta Devanagari font for Nepali & Hindi */
+  /* Stylish modern Anek Devanagari font for Nepali & Hindi with crisp optical balance */
   html[lang="ne"],
   html[lang="hi"] {
-    font-family: 'Mukta', 'Noto Sans Devanagari', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-    letter-spacing: 0.004em;
+    font-family: 'Anek Devanagari', 'Noto Sans Devanagari', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    letter-spacing: -0.005em;
   }
   html[lang="ne"] body,
   html[lang="hi"] body {
-    font-family: 'Mukta', 'Noto Sans Devanagari', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-    line-height: 1.48;
+    font-family: 'Anek Devanagari', 'Noto Sans Devanagari', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    line-height: 1.44;
   }
   .dark html[lang="ne"],
   .dark body {

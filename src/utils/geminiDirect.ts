@@ -11,7 +11,22 @@ const ALLOWED_TYPES = new Set([
   'udhari_repaid_in',
   'udhari_repaid_out',
 ]);
-const ALLOWED_SCOPES = new Set(['shop', 'home']);
+const DEFAULT_SCOPES = new Set(['shop', 'home']);
+
+function sanitizeScopeValue(raw: unknown, allowedScopes?: string[], fallback = 'shop'): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.trim();
+  if (!cleaned) return fallback;
+  if (allowedScopes && allowedScopes.length > 0) {
+    if (allowedScopes.includes(cleaned)) return cleaned;
+    const lower = cleaned.toLowerCase();
+    const match = allowedScopes.find((s) => s.toLowerCase() === lower);
+    if (match) return match;
+  }
+  if (DEFAULT_SCOPES.has(cleaned.toLowerCase())) return cleaned.toLowerCase();
+  if (/^[a-z0-9_-]{1,40}$/i.test(cleaned)) return cleaned;
+  return fallback;
+}
 const ALLOWED_CATEGORIES = new Set([
   'sales',
   'stock',
@@ -106,10 +121,15 @@ const ALLOWED_AUDIO_MIMES = new Set([
   'audio/webm',
   'audio/mp4',
   'audio/m4a',
+  'audio/x-m4a',
   'audio/mpeg',
   'audio/mp3',
   'audio/ogg',
   'audio/wav',
+  'audio/x-wav',
+  'audio/aac',
+  'audio/3gpp',
+  'audio/flac',
 ]);
 
 export function safeGeminiModel(raw?: string): string {
@@ -162,7 +182,10 @@ export function extractJsonObject(text: string): Record<string, unknown> | null 
   }
 }
 
-export function sanitizeParsedEntry(raw: unknown): DraftEntry | null {
+export function sanitizeParsedEntry(
+  raw: unknown,
+  opts?: { allowedScopes?: string[]; defaultScope?: string }
+): DraftEntry | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   const amtNum = typeof obj.amount === 'number' ? Math.round(obj.amount) : Math.round(Number(obj.amount));
@@ -171,9 +194,8 @@ export function sanitizeParsedEntry(raw: unknown): DraftEntry | null {
   const type = (typeof obj.type === 'string' && ALLOWED_TYPES.has(obj.type)
     ? obj.type
     : 'expense') as DraftEntry['type'];
-  const scope = (typeof obj.scope === 'string' && ALLOWED_SCOPES.has(obj.scope)
-    ? obj.scope
-    : 'shop') as DraftEntry['scope'];
+  const fallbackScope = opts?.defaultScope || opts?.allowedScopes?.[0] || 'shop';
+  const scope = sanitizeScopeValue(obj.scope, opts?.allowedScopes, fallbackScope) as DraftEntry['scope'];
   const defaultCat = type === 'income' || type === 'udhari_repaid_in' ? 'sales' : 'stock';
   const category = (typeof obj.category === 'string' && ALLOWED_CATEGORIES.has(obj.category)
     ? obj.category
@@ -199,11 +221,14 @@ export function sanitizeParsedEntry(raw: unknown): DraftEntry | null {
   };
 }
 
-export function sanitizeEntriesList(raw: unknown): DraftEntry[] {
+export function sanitizeEntriesList(
+  raw: unknown,
+  opts?: { allowedScopes?: string[]; defaultScope?: string }
+): DraftEntry[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .slice(0, 25)
-    .map((item) => sanitizeParsedEntry(item))
+    .map((item) => sanitizeParsedEntry(item, opts))
     .filter((item): item is DraftEntry => item !== null);
 }
 
@@ -284,8 +309,8 @@ export function sanitizeAction(raw: unknown): AIAction {
   const dayNum = typeof obj.dayOfMonth === 'number' ? Math.round(obj.dayOfMonth) : Math.round(Number(obj.dayOfMonth));
   const dayOfMonth = Number.isFinite(dayNum) && dayNum >= 1 && dayNum <= 28 ? dayNum : undefined;
   const scope =
-    typeof obj.scope === 'string' && ALLOWED_SCOPES.has(obj.scope)
-      ? (obj.scope as AIAction['scope'])
+    typeof obj.scope === 'string' && obj.scope.trim()
+      ? (sanitizeScopeValue(obj.scope) as AIAction['scope'])
       : undefined;
 
   let patch: AIAction['patch'];
@@ -295,8 +320,8 @@ export function sanitizeAction(raw: unknown): AIAction {
     if (typeof p.type === 'string' && ALLOWED_TYPES.has(p.type)) {
       cleanPatch.type = p.type as NonNullable<AIAction['patch']>['type'];
     }
-    if (typeof p.scope === 'string' && ALLOWED_SCOPES.has(p.scope)) {
-      cleanPatch.scope = p.scope as NonNullable<AIAction['patch']>['scope'];
+    if (typeof p.scope === 'string' && p.scope.trim()) {
+      cleanPatch.scope = sanitizeScopeValue(p.scope) as NonNullable<AIAction['patch']>['scope'];
     }
     if (typeof p.category === 'string' && ALLOWED_CATEGORIES.has(p.category)) {
       cleanPatch.category = p.category as NonNullable<AIAction['patch']>['category'];
@@ -358,11 +383,17 @@ interface GeminiRestResponse {
  * Calls Google's Gemini REST API directly from the client using the user's own API key.
  * Works identically in web browsers, static hosts, and standalone Android APKs (no local server required).
  */
+type GeminiContent = {
+  role: 'user' | 'model';
+  parts: GeminiPart[];
+};
+
 async function callGeminiRest(params: {
   apiKey: string;
   model?: string;
   systemInstruction?: string;
-  parts: GeminiPart[];
+  parts?: GeminiPart[];
+  contents?: GeminiContent[];
   jsonMode?: boolean;
   maxOutputTokens?: number;
   signal?: AbortSignal;
@@ -372,8 +403,12 @@ async function callGeminiRest(params: {
     return { ok: false, message: 'Add your Gemini API key in Settings.', status: 401 };
   }
   const url = buildGeminiEndpoint(params.model);
+  const contents: GeminiContent[] =
+    params.contents && params.contents.length > 0
+      ? params.contents
+      : [{ role: 'user', parts: params.parts || [] }];
   const body: Record<string, unknown> = {
-    contents: [{ role: 'user', parts: params.parts }],
+    contents,
     generationConfig: {
       temperature: 0.2,
       ...(params.jsonMode ? { responseMimeType: 'application/json' } : {}),
@@ -439,11 +474,16 @@ export async function parseCaptureGeminiDirect(params: {
   text?: string;
   lang: 'ne' | 'hi' | 'en';
   entryLang?: 'ne' | 'hi' | 'en';
+  currencyCode?: string;
+  currencySymbol?: string;
+  availableBooks?: Array<{ id: string; name: string }>;
+  defaultScope?: string;
   contextSummary?: string;
   signal?: AbortSignal;
 }): Promise<{
   ok: boolean;
   aborted?: boolean;
+  error?: string;
   entries: DraftEntry[];
   reply: string;
   transcript?: string;
@@ -456,27 +496,43 @@ export async function parseCaptureGeminiDirect(params: {
   const dataBase64 = sanitizeBase64(params.dataBase64);
   const noteText = (params.text || '').trim().slice(0, 1200);
   const contextSummary = (params.contextSummary || '').slice(0, 2000);
+  const currencyLabel = `${params.currencyCode || 'NPR'} (${params.currencySymbol || 'रु'})`;
+  const booksList = params.availableBooks && params.availableBooks.length > 0
+    ? params.availableBooks
+    : [{ id: 'shop', name: 'Shop' }, { id: 'home', name: 'Home' }];
+  const allowedScopes = booksList.map((b) => b.id);
+  const scopePipe = allowedScopes.join('|');
+  const booksDesc = booksList.map((b) => `"${b.id}" (${b.name})`).join(', ');
+  const fallbackScope = sanitizeScopeValue(params.defaultScope, allowedScopes, allowedScopes[0] || 'shop');
 
   const hasImage = Boolean(dataBase64 && ALLOWED_IMAGE_MIMES.has(mimeType));
   const hasAudio = Boolean(dataBase64 && ALLOWED_AUDIO_MIMES.has(mimeType));
   if (!hasImage && !hasAudio && !noteText) {
-    return { ok: false, entries: [], reply: '' };
+    return {
+      ok: false,
+      error: mimeType ? `Unsupported format (${mimeType})` : 'Nothing to read',
+      entries: [],
+      reply: '',
+    };
   }
 
-  const systemInstruction = `You are a warm, simple Nepali shop helper for a mother and older shopkeepers running a small shop.
-Carefully ${hasImage ? 'scan the bill, receipt, or handwritten note image' : hasAudio ? 'listen to the spoken voice clip' : 'read the note'} — the user may speak or write in Nepali, Hindi, or English.
-Keep "reply" in ${lang}.
+  const systemInstruction = `You are a warm, simple everyday expense & ledger helper for people of all ages.
+Carefully ${hasImage ? 'scan the bill, receipt, or handwritten note image' : hasAudio ? 'listen to the spoken voice clip' : 'read the note'}. The user may speak or write in any language (Nepali, Hindi, English, etc.).
+Keep "reply" in ${lang} (never use em-dashes or hyphens to join sentences).
 Write EVERY entry's "note" and "personName" strictly in ${entryLang}, regardless of what language was spoken or written!
+
+USER BOOKS / ACCOUNTS: ${booksDesc}.
+Default selected book: "${fallbackScope}". Use "${fallbackScope}" unless the user explicitly mentions a different book name from the list above.
 
 CRITICAL RULES:
 1. Extract EVERY separate transaction into the "entries" array (1 item if single bill, or multiple items if a note/recording lists several sales, expenses, or credits).
-2. Whole Nepalese rupees only (integers). NEVER invent numbers not clearly visible/heard.
-3. Keep "note" VERY SHORT, SIMPLE, and EASY for elderly people to read (2–4 plain everyday words max). Examples in Nepali: "कपी बेचेको", "किताब किनेको", "चिया खर्च", "भाडा तिरेको". Hindi: "कॉपी बेची", "किताब खरीदी", "चाय खर्च". English: "Notebook sold", "Books bought", "Tea".
-4. For credit/udhari lines with NO customer name, STILL include them in "entries" with type="udhari_given" (or udhari_taken), personName="", and a clear short note.
-5. Keep "reply" ULTRA-SHORT (max 1 tiny sentence, e.g. "Found 4 entries. Save?" / "४ वटा हिसाब भेटियो। सेभ गर्ने?").
+2. Currency is ${currencyLabel}. Whole integer amounts only. NEVER invent numbers not clearly visible/heard.
+3. Keep "note" VERY SHORT, SIMPLE, and EASY for anyone (including elderly users) to read (2 to 4 plain everyday words max).
+4. For credit/udhari/borrowed/lent lines with NO person name, STILL include them in "entries" with type="udhari_given" (or udhari_taken), personName="", and a clear short note.
+5. Keep "reply" ULTRA-SHORT (max 1 tiny sentence).
 6. Return STRICT JSON ONLY matching:
-{"entries":[{"amount":number,"type":"income|expense|udhari_given|udhari_taken|udhari_repaid_in|udhari_repaid_out","scope":"shop|home","category":"sales|stock|rent|utilities|transport|food|salary|packing|other|tailoring|commission|other_in","note":"...","personName":"","costPrice":0,"quantity":0,"confidence":0.9}],"transcript":"","reply":"..."}
-7. Shop context: ${contextSummary || 'General retail shop.'}`;
+{"entries":[{"amount":number,"type":"income|expense|udhari_given|udhari_taken|udhari_repaid_in|udhari_repaid_out","scope":"${scopePipe}","category":"sales|stock|rent|utilities|transport|food|salary|packing|other|tailoring|commission|other_in","note":"...","personName":"","costPrice":0,"quantity":0,"confidence":0.9}],"transcript":"","reply":"..."}
+7. Context: ${contextSummary || 'General personal/business expense tracker.'}`;
 
   const parts: GeminiPart[] = [];
   if (hasImage || hasAudio) {
@@ -486,7 +542,7 @@ CRITICAL RULES:
     ? `Extra note: "${noteText}". Extract every transaction cleanly into entries[] and give a tiny 1-line reply.`
     : hasImage
     ? 'Read every line carefully. Extract each transaction into entries[] and give a tiny 1-line reply.'
-    : 'Listen carefully. Extract each transaction into entries[] and give a tiny 1-line reply.';
+    : 'Listen carefully to the audio clip, transcribe into "transcript", extract each transaction into entries[], and give a tiny 1-line reply.';
   parts.push({ text: promptText });
 
   try {
@@ -498,9 +554,9 @@ CRITICAL RULES:
       jsonMode: true,
       signal: params.signal,
     });
-    if (!res.ok) return { ok: false, entries: [], reply: '' };
+    if (!res.ok) return { ok: false, error: res.message, entries: [], reply: '' };
     const parsed = extractJsonObject(res.text);
-    const entries = sanitizeEntriesList(parsed?.entries);
+    const entries = sanitizeEntriesList(parsed?.entries, { allowedScopes, defaultScope: fallbackScope });
     const fallbackReply =
       entries.length > 0
         ? lang === 'Nepali'
@@ -520,7 +576,8 @@ CRITICAL RULES:
     if (err instanceof DOMException && err.name === 'AbortError') {
       return { ok: false, aborted: true, entries: [], reply: '' };
     }
-    return { ok: false, entries: [], reply: '' };
+    const msg = err instanceof Error ? err.message.slice(0, 120) : 'Network error';
+    return { ok: false, error: msg, entries: [], reply: '' };
   }
 }
 
@@ -543,7 +600,7 @@ export async function editDraftsGeminiDirect(params: {
   const systemInstruction = `You are a fast ledger draft editor for a Nepali shopkeeper.
 Apply the user's simple edit instruction to the provided list of draft entries.
 You may edit amounts/types/notes/personName/categories, remove items, or split/add items as requested.
-Write every entry's "note" and "personName" strictly in ${entryLang} using 2–4 simple everyday words easy for elderly readers.
+Write every entry's "note" and "personName" strictly in ${entryLang} using 2 to 4 simple everyday words easy for elderly readers.
 Keep "reply" in ${lang}, max 1 tiny sentence (e.g. "Updated!" / "सच्याइयो!").
 Return STRICT JSON ONLY:
 {"entries":[{"amount":number,"type":"income|expense|udhari_given|udhari_taken|udhari_repaid_in|udhari_repaid_out","scope":"shop|home","category":"sales|stock|rent|utilities|transport|food|salary|packing|other|tailoring|commission|other_in","note":"...","personName":"","costPrice":0,"quantity":0,"confidence":0.9}],"reply":"..."}`;
@@ -579,62 +636,134 @@ export async function chatGeminiDirect(params: {
   userText: string;
   lang: 'ne' | 'hi' | 'en';
   entryLang?: 'ne' | 'hi' | 'en';
+  currencyCode?: string;
+  currencySymbol?: string;
+  availableBooks?: Array<{ id: string; name: string }>;
+  defaultScope?: string;
   contextSummary?: string;
   history?: Array<{ role: 'user' | 'assistant'; text: string }>;
   imageMimeType?: string;
   imageBase64?: string;
+  audioMimeType?: string;
+  audioBase64?: string;
   signal?: AbortSignal;
 }): Promise<{
   ok: boolean;
   aborted?: boolean;
   reply: string;
+  transcript?: string;
+  error?: string;
   entries: DraftEntry[];
   action: AIAction;
 }> {
   const userText = (params.userText || '').trim();
   const imageMimeType = normalizeMime(params.imageMimeType);
   const imageBase64 = sanitizeBase64(params.imageBase64);
+  const audioMimeType = normalizeMime(params.audioMimeType);
+  const audioBase64 = sanitizeBase64(params.audioBase64);
   const hasImage = Boolean(imageBase64 && ALLOWED_IMAGE_MIMES.has(imageMimeType));
-  if ((!userText && !hasImage) || userText.length > 2000) {
+  const hasAudio = Boolean(audioBase64 && ALLOWED_AUDIO_MIMES.has(audioMimeType));
+  if ((!userText && !hasImage && !hasAudio) || userText.length > 4000) {
     return { ok: false, reply: '', entries: [], action: { kind: 'none' } };
   }
 
   const lang = langName(params.lang);
   const entryLang = langName(params.entryLang || 'ne');
-  const contextSummary = (params.contextSummary || '').slice(0, 6000);
-  const historyLines = (params.history || [])
-    .slice(-14)
-    .map((h) => {
-      const roleLabel = h.role === 'assistant' ? 'Assistant' : 'User';
-      const txt = (h.text || '').trim().slice(0, 320);
-      return txt ? `${roleLabel}: ${txt}` : '';
-    })
-    .filter(Boolean);
-  const historyBlock = historyLines.length > 0 ? historyLines.join('\n') : '(No earlier messages yet.)';
+  const currencyLabel = `${params.currencyCode || 'NPR'} (${params.currencySymbol || 'रु'})`;
+  const booksList = params.availableBooks && params.availableBooks.length > 0
+    ? params.availableBooks
+    : [{ id: 'shop', name: 'Shop' }, { id: 'home', name: 'Home' }];
+  const allowedScopes = booksList.map((b) => b.id);
+  const scopePipe = allowedScopes.join('|');
+  const booksDesc = booksList.map((b) => `"${b.id}" (${b.name})`).join(', ');
+  const fallbackScope = sanitizeScopeValue(params.defaultScope, allowedScopes, allowedScopes[0] || 'shop');
+  const contextSummary = (params.contextSummary || '').slice(0, 10000);
 
-  const systemInstruction = `You are a warm, ultra-simple helper inside Dukaan Khata (a Nepali mom's shop ledger).
+  // Build real multi-turn conversation history for this active chat session only.
+  // Respects a generous 18,000-character budget (~4,500 tokens) while keeping the most recent turns intact.
+  const MAX_HISTORY_TURNS = 60;
+  const MAX_HISTORY_CHARS = 18_000;
+  const rawHistory = (params.history || []).filter((h) => (h.text || '').trim().length > 0);
+  const selectedTurns: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  let charCount = 0;
+  for (let i = rawHistory.length - 1; i >= 0 && selectedTurns.length < MAX_HISTORY_TURNS; i -= 1) {
+    const t = rawHistory[i].text.trim().slice(0, 1200);
+    if (!t) continue;
+    if (charCount + t.length > MAX_HISTORY_CHARS && selectedTurns.length >= 2) break;
+    selectedTurns.unshift({ role: rawHistory[i].role, text: t });
+    charCount += t.length;
+  }
+
+  // Merge consecutive same-role turns so Gemini's multi-turn contents stay strictly alternating.
+  const contents: GeminiContent[] = [];
+  for (const turn of selectedTurns) {
+    const gRole: 'user' | 'model' = turn.role === 'assistant' ? 'model' : 'user';
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === gRole) {
+      prev.parts.push({ text: turn.text });
+    } else {
+      contents.push({ role: gRole, parts: [{ text: turn.text }] });
+    }
+  }
+  // Ensure contents starts with user role for Gemini REST API compatibility
+  while (contents.length > 0 && contents[0].role !== 'user') {
+    contents.shift();
+  }
+
+  const currentParts: GeminiPart[] = [];
+  if (hasImage) {
+    currentParts.push({ inline_data: { mime_type: imageMimeType, data: imageBase64 } });
+  }
+  if (hasAudio) {
+    currentParts.push({ inline_data: { mime_type: audioMimeType, data: audioBase64 } });
+  }
+  const currentPromptText = userText
+    ? hasAudio
+      ? `${userText} (Also listen carefully to the attached voice clip and transcribe what was spoken into "transcript".)`
+      : userText
+    : hasImage && hasAudio
+    ? 'Look at the attached photo and listen to the attached voice clip. Transcribe the voice into "transcript", extract every transaction into entries[], and reply briefly.'
+    : hasAudio
+    ? 'Listen carefully to the attached voice clip. Transcribe what the user said into "transcript", answer or extract every transaction into entries[], and give a brief helpful reply.'
+    : 'Read all transactions or answer questions about this photo cleanly with a brief helpful reply.';
+  currentParts.push({ text: currentPromptText });
+
+  const lastTurn = contents[contents.length - 1];
+  if (lastTurn && lastTurn.role === 'user') {
+    lastTurn.parts.push(...currentParts);
+  } else {
+    contents.push({ role: 'user', parts: currentParts });
+  }
+
+  const systemInstruction = `You are a warm, smart, ultra-simple expense & ledger assistant inside Dukaan Khata.
+People of all ages use this app globally to track any books/accounts they need (business, shop, home, personal, farm, rental, etc.).
 Keep "reply" strictly in ${lang} (unless the user explicitly asks to switch language, then reply in the NEW language!).
-Whenever creating or editing entries[], write EVERY entry's "note" and "personName" strictly in ${entryLang} using 2–4 plain everyday words (easy for elderly users to read, e.g. "कपी बेचेको", "चिया खर्च", "Notebook sold").
+Whenever creating or editing entries[], write EVERY entry's "note" and "personName" strictly in ${entryLang} using 2 to 4 plain everyday words.
+
+BOOKS / ACCOUNTS: ${booksDesc}.
+SMART BOOK SELECTION (IMPORTANT):
+- There is NO manual book dropdown on this screen. Decide which book each entry belongs to using common sense from the message, photo, audio, and conversation history (for example: groceries, milk, vegetables, electricity at home, school fees, family -> home or personal; sales, stock, customer, wholesale, tailoring, shop rent -> shop or business; seeds, fertilizer, harvest -> farm; trip, hotel, flight -> travel).
+- If there are 2 or more books and it is genuinely unclear which book an entry belongs to (for example "spent 500", "paid 200", "tea 50", or ambiguous bill/voice clip) and the user did not mention it in this message or earlier in this chat: DO NOT guess blindly. Return "entries": [] and "action": {"kind":"none"}, and warmly ask the user in 1 short sentence which book it belongs to (listing the likely options by name).
+- When the user replies specifying the book in a follow-up message, use the earlier chat turns to recall the amount/details and immediately create the entry in that book!
+- Only fall back to "${fallbackScope}" if there is just 1 book.
+Currency: ${currencyLabel}. Whole integer amounts only. NEVER invent numbers.
 
 CRITICAL STYLE:
-- "reply" MUST be 1 SHORT plain sentence (max 12-15 words). Mom must understand instantly!
-- Remember and use the Previous Conversation below so follow-ups make complete sense!
-- NEVER write long paragraphs, NEVER repeat every transaction in prose, NEVER lecture about missing customer names!
-- Whole Nepalese rupees only. NEVER invent numbers.
+- "reply" MUST be clear, concise, and easy to understand (1 to 2 short plain sentences max). Never use em-dashes or hyphens to join sentences.
+- You have FULL memory of this chat conversation (every message in the active chat thread above). Answer follow-ups accurately using earlier turns.
+- When audio is attached, include the exact spoken words in "transcript".
+- NEVER lecture about missing customer names.
 
 LIVE APP STATE:
 ${contextSummary || 'No summary provided.'}
 
-PREVIOUS CONVERSATION:
-${historyBlock}
-
-FULL APP CONTROL — choose the right "action.kind":
-- "add_entries": user sends a bill/note photo OR states 1+ new transactions (put ALL in "entries"!).
+FULL APP CONTROL: choose the right "action.kind":
+- "add_entries": user sends a bill/note photo, audio clip, or states 1+ new transactions (put ALL in "entries"!).
 - "edit_entry": fix an existing entry (targetEntryId, patch).
 - "delete_entry": delete a specific recent entry (targetEntryId).
 - "restore_entry": restore a deleted entry or unsaved AI scan from Recycle Bin (targetEntryId optional).
 - "empty_recycle_bin": empty Recycle Bin.
-- "record_repayment": customer/shop repayment (personName, amount, isReceiving).
+- "record_repayment": customer/contact repayment (personName, amount, isReceiving).
 - "navigate": open any screen (targetRoute: home|insights|udhari|history|khata_book|cash_tally|month_report|settings|queue|recycle_bin|activity_log; optional insightsTab: overall|expense|income|udhari|goals|profit; optional settingsSection: root|shop|ai|queue|helpers|reminders|security|backup|help|about).
 - "set_theme": theme dark|light|system.
 - "set_language" / "set_khata_language": language ne|hi|en.
@@ -650,31 +779,22 @@ FULL APP CONTROL — choose the right "action.kind":
 - "close_day", "open_add_entry" (optional defaultEntryType), "open_capture" (captureKind: voice|camera|upload), "new_chat", "clear_chat", "undo", "redo", "none".
 
 Return STRICT JSON ONLY:
-{"reply":"...","entries":[{"amount":number,"type":"income|expense|udhari_given|udhari_taken|udhari_repaid_in|udhari_repaid_out","scope":"shop|home","category":"sales|stock|rent|utilities|transport|food|salary|packing|other|tailoring|commission|other_in","note":"...","personName":"","costPrice":0,"quantity":0,"confidence":0.9}],"action":{"kind":"..."}}`;
-
-  const parts: GeminiPart[] = [];
-  if (hasImage) {
-    parts.push({ inline_data: { mime_type: imageMimeType, data: imageBase64 } });
-  }
-  parts.push({
-    text: hasImage
-      ? userText || 'Read all transactions from this photo into entries[] with a 1-line friendly reply.'
-      : userText,
-  });
+{"reply":"...","transcript":"","entries":[{"amount":number,"type":"income|expense|udhari_given|udhari_taken|udhari_repaid_in|udhari_repaid_out","scope":"${scopePipe}","category":"sales|stock|rent|utilities|transport|food|salary|packing|other|tailoring|commission|other_in","note":"...","personName":"","costPrice":0,"quantity":0,"confidence":0.9}],"action":{"kind":"..."}}`;
 
   try {
     const res = await callGeminiRest({
       apiKey: params.apiKey,
       model: params.model,
       systemInstruction,
-      parts,
+      contents,
       jsonMode: true,
       signal: params.signal,
     });
-    if (!res.ok) return { ok: false, reply: '', entries: [], action: { kind: 'none' } };
+    if (!res.ok) return { ok: false, error: res.message, reply: '', entries: [], action: { kind: 'none' } };
     const parsed = extractJsonObject(res.text);
-    const entries = sanitizeEntriesList(parsed?.entries);
+    const entries = sanitizeEntriesList(parsed?.entries, { allowedScopes, defaultScope: fallbackScope });
     const action = sanitizeAction(parsed?.action);
+    const transcript = typeof parsed?.transcript === 'string' ? parsed.transcript.trim().slice(0, 600) : undefined;
     const fallbackReply =
       entries.length > 0
         ? lang === 'Nepali'
@@ -691,6 +811,7 @@ Return STRICT JSON ONLY:
     return {
       ok: true,
       reply,
+      transcript,
       entries,
       action: entries.length > 0 && action.kind === 'none' ? { kind: 'add_entries' } : action,
     };
@@ -698,6 +819,7 @@ Return STRICT JSON ONLY:
     if (err instanceof DOMException && err.name === 'AbortError') {
       return { ok: false, aborted: true, reply: '', entries: [], action: { kind: 'none' } };
     }
-    return { ok: false, reply: '', entries: [], action: { kind: 'none' } };
+    const msg = err instanceof Error ? err.message.slice(0, 120) : 'Network error';
+    return { ok: false, error: msg, reply: '', entries: [], action: { kind: 'none' } };
   }
 }

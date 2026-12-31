@@ -22,6 +22,7 @@ import type {
   BookScope,
   CategoryBudget,
   CategoryId,
+  CustomBook,
   InsightsTab,
   LedgerEntry,
   Language,
@@ -94,6 +95,8 @@ export function InsightsScreen({
   budgets,
   goals,
   queueCount = 0,
+  books,
+  activeBook,
   lang,
   isDark,
   initialTab = 'overall',
@@ -105,6 +108,8 @@ export function InsightsScreen({
   budgets: CategoryBudget[];
   goals: SavingsGoal[];
   queueCount?: number;
+  books?: CustomBook[];
+  activeBook?: BookScope;
   lang: Language;
   isDark: boolean;
   initialTab?: InsightsTab;
@@ -113,8 +118,15 @@ export function InsightsScreen({
   onUpdateGoalSaved: (goalId: string, addAmount: number) => void;
 }) {
   const s = getStrings(lang);
+  const bookList: CustomBook[] =
+    books && books.length > 0
+      ? books
+      : [
+          { id: 'shop', name: s.shop, isDefault: true },
+          { id: 'home', name: s.homeScope },
+        ];
   const todayBs = getTodayBS();
-  const [scope, setScope] = useState<BookScope>('shop');
+  const [scope, setScope] = useState<BookScope>(activeBook || bookList[0]?.id || 'shop');
   const [tab, setTab] = useState<InsightsTab>(initialTab);
   const [overallMetric, setOverallMetric] = useState<'expense' | 'income'>('expense');
   const [selectedBsKey, setSelectedBsKey] = useState(bsKey(todayBs.year, todayBs.month));
@@ -211,23 +223,42 @@ export function InsightsScreen({
         />
 
         <div className="px-4 space-y-4">
-          {/* Shop / Home Switch (Rectangular Segmented Control) */}
-          <div className="flex items-center p-1 rounded-lg bg-[var(--bg-tile)] border border-[var(--border-hairline)]">
-            {(['shop', 'home'] as BookScope[]).map((sc) => (
-              <button
-                key={sc}
-                type="button"
-                onClick={() => setScope(sc)}
-                className={`flex-1 min-h-[38px] rounded-md text-[14px] font-semibold transition-colors ${
-                  scope === sc
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {sc === 'shop' ? s.shop : s.homeScope}
-              </button>
-            ))}
-          </div>
+          {/* Dynamic Book Switch (Segmented for 2, scrollable single-line row for 3+) */}
+          {bookList.length <= 2 ? (
+            <div className="flex items-center p-1 rounded-lg bg-[var(--bg-tile)] border border-[var(--border-hairline)]">
+              {bookList.map((b) => (
+                <button
+                  key={b.id}
+                  type="button"
+                  onClick={() => setScope(b.id)}
+                  className={`flex-1 min-h-[38px] rounded-md text-[14px] font-semibold whitespace-nowrap transition-colors ${
+                    scope === b.id
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {b.name}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+              {bookList.map((b) => (
+                <button
+                  key={b.id}
+                  type="button"
+                  onClick={() => setScope(b.id)}
+                  className={`min-h-[38px] px-4 rounded-lg text-[13.5px] font-semibold whitespace-nowrap shrink-0 border transition-colors ${
+                    scope === b.id
+                      ? 'bg-[#09090B] dark:bg-[#F4F4F5] text-white dark:text-[#09090B] border-transparent'
+                      : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-hairline)]'
+                  }`}
+                >
+                  {b.name}
+                </button>
+              ))}
+            </div>
+          )}
 
           {/* Scrollable Rectangular Tabs (no bubbly pills) */}
           <div className="relative -mx-4 px-4">

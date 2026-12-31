@@ -6,7 +6,9 @@ import {
   ImagePlus,
   Loader2,
   Mic,
+  Pause,
   Pencil,
+  Play,
   Send,
   Settings as SettingsIcon,
   Square,
@@ -20,8 +22,9 @@ import { compressImageDataUrl } from '../utils/aiClient';
 import { formatNumber, formatRupees } from '../utils/bsCalendar';
 import { getStrings } from '../utils/i18n';
 import { formatSimpleRegisterLine } from '../utils/ledger';
+import { formatRecordingDuration, pickSupportedAudioMime } from '../utils/queueHelpers';
 import { getMediaBlob, saveMediaBlob } from '../utils/storage';
-import { BrandLogo, TopHeader } from './UI';
+import { TopHeader } from './UI';
 
 export function AIScreen({
   state,
@@ -45,7 +48,13 @@ export function AIScreen({
   state: AppStateData;
   aiBusy: boolean;
   interruptedPrompt?: string | null;
-  onSendMessage: (cleanText: string, imgData?: string | null, receiptId?: string) => void;
+  onSendMessage: (
+    cleanText: string,
+    imgData?: string | null,
+    receiptId?: string,
+    bookScope?: string,
+    audio?: { dataUrl: string; mediaKey: string; mimeType: string }
+  ) => void;
   onStopAI: () => void;
   onRetryInterrupted?: () => void;
   onDismissInterrupted?: () => void;
@@ -65,37 +74,79 @@ export function AIScreen({
   const [showSessions, setShowSessions] = useState(false);
   const [input, setInput] = useState('');
   const [listening, setListening] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [recordingPaused, setRecordingPaused] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
   const [attachedImg, setAttachedImg] = useState<string | null>(null);
+  const [attachedAudio, setAttachedAudio] = useState<{ dataUrl: string; mimeType: string; seconds: number } | null>(null);
+  const [micError, setMicError] = useState('');
   const [hydratedImgs, setHydratedImgs] = useState<Record<string, string>>({});
+  const [hydratedAudio, setHydratedAudio] = useState<Record<string, string>>({});
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const discardOnStopRef = useRef(false);
+  const recordSecondsRef = useRef(0);
+  recordSecondsRef.current = recordSeconds;
+
+  useEffect(() => {
+    return () => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!recording || recordingPaused) return;
+    const id = window.setInterval(() => setRecordSeconds((prev) => prev + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [recording, recordingPaused]);
 
   useEffect(() => {
     let active = true;
-    const missing = state.aiMessages.filter(
+    const missingImgs = state.aiMessages.filter(
       (m) => m.imageMediaKey && !m.imagePreview && !hydratedImgs[m.imageMediaKey]
     );
-    if (missing.length === 0) return;
-    Promise.all(
-      missing.map(async (m) => {
+    const missingAudios = state.aiMessages.filter(
+      (m) => m.audioMediaKey && !m.audioPreview && !hydratedAudio[m.audioMediaKey]
+    );
+    if (missingImgs.length === 0 && missingAudios.length === 0) return;
+
+    Promise.all([
+      ...missingImgs.map(async (m) => {
         const key = m.imageMediaKey!;
         const blob = await getMediaBlob(key);
-        return blob ? { key, blob } : null;
-      })
-    ).then((items) => {
+        return blob ? { kind: 'img' as const, key, blob } : null;
+      }),
+      ...missingAudios.map(async (m) => {
+        const key = m.audioMediaKey!;
+        const blob = await getMediaBlob(key);
+        return blob ? { kind: 'audio' as const, key, blob } : null;
+      }),
+    ]).then((items) => {
       if (!active) return;
-      const updates: Record<string, string> = {};
+      const imgUpdates: Record<string, string> = {};
+      const audioUpdates: Record<string, string> = {};
       for (const it of items) {
-        if (it) updates[it.key] = it.blob;
+        if (!it) continue;
+        if (it.kind === 'img') imgUpdates[it.key] = it.blob;
+        else audioUpdates[it.key] = it.blob;
       }
-      if (Object.keys(updates).length > 0) {
-        setHydratedImgs((prev) => ({ ...prev, ...updates }));
+      if (Object.keys(imgUpdates).length > 0) {
+        setHydratedImgs((prev) => ({ ...prev, ...imgUpdates }));
+      }
+      if (Object.keys(audioUpdates).length > 0) {
+        setHydratedAudio((prev) => ({ ...prev, ...audioUpdates }));
       }
     });
     return () => {
       active = false;
     };
-  }, [state.aiMessages, hydratedImgs]);
+  }, [state.aiMessages, hydratedImgs, hydratedAudio]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -112,6 +163,13 @@ export function AIScreen({
     return () => window.removeEventListener('keydown', onKey);
   }, [showSessions]);
 
+  const stopStream = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+  };
+
   const handlePickImage = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -124,13 +182,19 @@ export function AIScreen({
     e.target.value = '';
   };
 
-  const sendMessage = async (raw: string) => {
+  const sendMessage = async (
+    raw: string,
+    audioOverride?: { dataUrl: string; mimeType: string; seconds: number } | null
+  ) => {
     const clean = raw.trim();
     const imgData = attachedImg;
-    if ((!clean && !imgData) || aiBusy) return;
+    const audioPayload = audioOverride !== undefined ? audioOverride : attachedAudio;
+    if ((!clean && !imgData && !audioPayload) || aiBusy) return;
 
     setInput('');
     setAttachedImg(null);
+    setAttachedAudio(null);
+    setMicError('');
 
     let receiptId: string | undefined;
     if (imgData) {
@@ -139,10 +203,18 @@ export function AIScreen({
       setHydratedImgs((prev) => ({ ...prev, [receiptId!]: imgData }));
     }
 
-    onSendMessage(clean, imgData, receiptId);
+    let savedAudio: { dataUrl: string; mediaKey: string; mimeType: string } | undefined;
+    if (audioPayload) {
+      const mediaKey = `aiaudio_${Date.now()}`;
+      await saveMediaBlob(mediaKey, audioPayload.dataUrl);
+      setHydratedAudio((prev) => ({ ...prev, [mediaKey]: audioPayload.dataUrl }));
+      savedAudio = { dataUrl: audioPayload.dataUrl, mediaKey, mimeType: audioPayload.mimeType };
+    }
+
+    onSendMessage(clean, imgData, receiptId, undefined, savedAudio);
   };
 
-  const handleMic = () => {
+  const startSpeechFallback = () => {
     const win = window as unknown as {
       SpeechRecognition?: new () => {
         lang: string;
@@ -160,18 +232,115 @@ export function AIScreen({
       };
     };
     const Rec = win.SpeechRecognition || win.webkitSpeechRecognition;
-    if (!Rec) return;
+    if (!Rec) {
+      setMicError(s.voiceNotSupported);
+      return;
+    }
     const r = new Rec();
     r.lang = lang === 'ne' ? 'ne-NP' : lang === 'hi' ? 'hi-IN' : 'en-US';
     r.onresult = (ev) => {
       const spoken = ev.results[0][0].transcript;
       setInput((prev) => (prev ? `${prev} ${spoken}` : spoken));
     };
-    r.onerror = () => setListening(false);
+    r.onerror = () => {
+      setListening(false);
+      setMicError(s.voiceNotSupported);
+    };
     r.onend = () => setListening(false);
     setListening(true);
     r.start();
   };
+
+  const startRecording = async () => {
+    setMicError('');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
+      const preferredMime = pickSupportedAudioMime();
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+      chunksRef.current = [];
+      discardOnStopRef.current = false;
+      setRecordSeconds(0);
+      setRecordingPaused(false);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        stopStream();
+        const shouldDiscard = discardOnStopRef.current;
+        discardOnStopRef.current = false;
+        if (shouldDiscard || chunksRef.current.length === 0) return;
+        const rawMime = recorder.mimeType || preferredMime || 'audio/webm';
+        const mimeType = rawMime.split(';')[0].trim().toLowerCase() || 'audio/webm';
+        const blob = new Blob(chunksRef.current, { type: mimeType });
+        const secs = Math.max(1, recordSecondsRef.current);
+        const reader = new FileReader();
+        reader.onload = () => {
+          const dataUrl = String(reader.result);
+          // Attach cleanly so user can review, add a photo/text, OR tap Send right away
+          setAttachedAudio({ dataUrl, mimeType, seconds: secs });
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start(250);
+      setRecording(true);
+    } catch {
+      startSpeechFallback();
+    }
+  };
+
+  const pauseOrResumeRecording = () => {
+    const rec = mediaRecorderRef.current;
+    if (!rec) return;
+    try {
+      if (rec.state === 'recording' && typeof rec.pause === 'function') {
+        rec.pause();
+        setRecordingPaused(true);
+      } else if (rec.state === 'paused' && typeof rec.resume === 'function') {
+        rec.resume();
+        setRecordingPaused(false);
+      }
+    } catch {
+      // Ignore if unsupported by WebView
+    }
+  };
+
+  const stopRecording = (discard = false) => {
+    const rec = mediaRecorderRef.current;
+    if (rec && (rec.state === 'recording' || rec.state === 'paused')) {
+      discardOnStopRef.current = discard;
+      try {
+        if (rec.state === 'paused' && typeof rec.requestData === 'function') rec.requestData();
+        rec.stop();
+      } catch {
+        stopStream();
+      }
+    }
+    setRecording(false);
+    setRecordingPaused(false);
+  };
+
+  const handleMic = () => {
+    if (recording) {
+      stopRecording(false);
+      return;
+    }
+    if (typeof MediaRecorder !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
+      void startRecording();
+    } else {
+      startSpeechFallback();
+    }
+  };
+
+  const supportsPause =
+    typeof MediaRecorder !== 'undefined' &&
+    typeof MediaRecorder.prototype?.pause === 'function' &&
+    typeof MediaRecorder.prototype?.resume === 'function';
 
   const isEmpty = state.aiMessages.length === 0;
 
@@ -270,11 +439,10 @@ export function AIScreen({
         >
           {isEmpty ? (
             <div className="h-full flex flex-col items-center justify-center text-center px-6 py-8">
-              <BrandLogo size={52} className="mb-4" />
-              <h2 className="text-[19px] font-semibold tracking-tight text-[var(--text-primary)]">
+              <h2 className="text-[22px] font-bold tracking-tight text-[var(--text-primary)]">
                 {s.aiWelcomeTitle}
               </h2>
-              <p className="text-[14px] text-[var(--text-muted)] mt-1.5 max-w-[260px] leading-relaxed">
+              <p className="text-[14.5px] text-[var(--text-muted)] mt-2 max-w-[280px] leading-relaxed">
                 {s.aiWelcomeSubtitle}
               </p>
             </div>
@@ -308,6 +476,13 @@ export function AIScreen({
                           src={msg.imagePreview || hydratedImgs[msg.imageMediaKey!]}
                           alt={s.receiptPhoto}
                           className="w-full max-w-[220px] max-h-[200px] rounded-xl object-cover border border-white/15"
+                        />
+                      )}
+                      {(msg.audioPreview || (msg.audioMediaKey && hydratedAudio[msg.audioMediaKey])) && (
+                        <audio
+                          controls
+                          src={msg.audioPreview || hydratedAudio[msg.audioMediaKey!]}
+                          className="w-full max-w-[230px] h-9"
                         />
                       )}
                       <p className="whitespace-pre-wrap">{msg.text}</p>
@@ -478,24 +653,98 @@ export function AIScreen({
           }}
           className="shrink-0 px-3 pt-2 pb-[92px] bg-[var(--bg-canvas)] border-t border-[var(--border-hairline)]"
         >
-          {attachedImg && (
-            <div className="mb-2 flex items-center gap-2.5 px-2.5 py-2 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] w-fit max-w-full">
-              <img
-                src={attachedImg}
-                alt={s.receiptPhoto}
-                className="w-11 h-11 rounded-xl object-cover border border-[var(--border-hairline)] shrink-0"
-              />
-              <span className="text-[12.5px] font-medium text-[var(--text-secondary)] truncate">
-                {s.aiPhotoAttached}
-              </span>
-              <button
-                type="button"
-                aria-label={s.removePhoto}
-                onClick={() => setAttachedImg(null)}
-                className="w-7 h-7 rounded-full bg-[var(--bg-tile)] flex items-center justify-center shrink-0"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+
+          {recording && (
+            <div className="mb-2 flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#111113] dark:bg-[#1C1C21] text-white border border-white/10">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                    recordingPaused ? 'bg-amber-400' : 'bg-red-500 animate-pulse'
+                  }`}
+                />
+                <span className="text-[12.5px] font-semibold truncate">
+                  {recordingPaused ? s.recordingPaused : s.recordingLive}
+                </span>
+                <span className="text-[13px] font-bold tabular-nums shrink-0">
+                  {formatRecordingDuration(recordSeconds)}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {supportsPause && (
+                  <button
+                    type="button"
+                    onClick={pauseOrResumeRecording}
+                    aria-label={recordingPaused ? s.resumeBtn : s.pauseBtn}
+                    className="h-8 px-2.5 rounded-lg bg-white/15 text-white text-[12px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                  >
+                    {recordingPaused ? <Play className="w-3.5 h-3.5 fill-current" /> : <Pause className="w-3.5 h-3.5 fill-current" />}
+                    <span>{recordingPaused ? s.resumeBtn : s.pauseBtn}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => stopRecording(false)}
+                  aria-label={s.aiStop}
+                  className="h-8 px-2.5 rounded-lg bg-red-600 text-white text-[12px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  <span>{s.aiStop}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stopRecording(true)}
+                  aria-label={s.cancel}
+                  className="w-8 h-8 rounded-lg bg-white/10 text-white flex items-center justify-center shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {micError && (
+            <p className="mb-2 px-1 text-[12px] font-medium text-[var(--accent-red)]">{micError}</p>
+          )}
+
+          {(attachedImg || attachedAudio) && (
+            <div className="mb-2 flex items-center gap-2 overflow-x-auto no-scrollbar">
+              {attachedImg && (
+                <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] shrink-0 max-w-full">
+                  <img
+                    src={attachedImg}
+                    alt={s.receiptPhoto}
+                    className="w-10 h-10 rounded-lg object-cover border border-[var(--border-hairline)] shrink-0"
+                  />
+                  <span className="text-[12px] font-medium text-[var(--text-secondary)] truncate">
+                    {s.aiPhotoAttached}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={s.removePhoto}
+                    onClick={() => setAttachedImg(null)}
+                    className="w-6 h-6 rounded-full bg-[var(--bg-tile)] flex items-center justify-center shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+              {attachedAudio && (
+                <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] shrink-0">
+                  <Mic className="w-4 h-4 text-[var(--accent-blue)] shrink-0" />
+                  <audio controls src={attachedAudio.dataUrl} className="w-[140px] h-7" />
+                  <span className="text-[11.5px] font-semibold tabular-nums text-[var(--text-muted)] shrink-0">
+                    {formatRecordingDuration(attachedAudio.seconds)}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={s.cancel}
+                    onClick={() => setAttachedAudio(null)}
+                    className="w-6 h-6 rounded-full bg-[var(--bg-tile)] flex items-center justify-center shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -520,12 +769,14 @@ export function AIScreen({
               onClick={handleMic}
               aria-label={s.voice}
               className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${
-                listening
+                recording
+                  ? 'bg-[#DC2626] text-white'
+                  : listening
                   ? 'bg-[#2563EB] text-white'
                   : 'bg-[var(--bg-tile)] text-[var(--text-primary)]'
               }`}
             >
-              <Mic className="w-[19px] h-[19px]" strokeWidth={1.9} />
+              {recording ? <Square className="w-4 h-4 fill-current" /> : <Mic className="w-[19px] h-[19px]" strokeWidth={1.9} />}
             </button>
             <input
               type="text"
@@ -546,7 +797,7 @@ export function AIScreen({
             ) : (
               <button
                 type="submit"
-                disabled={!input.trim() && !attachedImg}
+                disabled={(!input.trim() && !attachedImg && !attachedAudio) || recording}
                 aria-label={s.save}
                 className="w-10 h-10 rounded-lg bg-[#09090B] dark:bg-[#F4F4F5] text-white dark:text-[#09090B] flex items-center justify-center shrink-0 disabled:opacity-30"
               >

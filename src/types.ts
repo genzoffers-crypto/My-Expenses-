@@ -1,6 +1,12 @@
 export type Language = 'ne' | 'hi' | 'en';
 export type ThemeMode = 'dark' | 'light' | 'system';
-export type BookScope = 'shop' | 'home';
+export type BookScope = string;
+
+export interface CustomBook {
+  id: string;
+  name: string;
+  isDefault?: boolean;
+}
 export type EntryType = 'income' | 'expense' | 'udhari_given' | 'udhari_taken' | 'udhari_repaid_in' | 'udhari_repaid_out';
 export type ExpenseCategory = 'stock' | 'rent' | 'utilities' | 'transport' | 'food' | 'salary' | 'packing' | 'other';
 export type IncomeCategory = 'sales' | 'tailoring' | 'commission' | 'other_in';
@@ -72,6 +78,7 @@ export interface QueueItem {
   nextRetryAt?: number;
   lastError?: string;
   createdAt: number;
+  scope?: BookScope;
   parsedDraft?: Partial<LedgerEntry> & { confidence?: number; aiFields?: string[] };
   /** Saved multi-entry AI review batch so pressing Back never loses parsed entries */
   savedDrafts?: DraftEntry[];
@@ -120,6 +127,7 @@ export interface QueueSettings {
   autoSendOnline: boolean;
   timerMinutes: number; // 0 = manual/online only, 5, 15, 30, 60
   autoSaveClear: boolean;
+  paused?: boolean;
 }
 
 export interface QuickTemplate {
@@ -142,6 +150,11 @@ export interface AppSettings {
   language: Language;
   /** Separate language for entries written into the Khata copy (defaults to 'ne') */
   khataEntryLanguage?: Language;
+  /** Global currency preference (defaults to NPR / रु for existing Nepali ledgers) */
+  currencyCode?: string;
+  currencySymbol?: string;
+  /** Customizable books/trackers (e.g. Shop, Home, Personal, Farm, Rental) */
+  books?: CustomBook[];
   theme: ThemeMode;
   largeText: boolean;
   openingBalance: number;
@@ -249,6 +262,9 @@ export interface AIMessage {
   createdAt: number;
   imagePreview?: string; // In-memory preview only (stripped from localStorage)
   imageMediaKey?: string; // IndexedDB key so chat photos survive reload without bloating localStorage
+  audioPreview?: string; // In-memory audio preview data URL
+  audioMediaKey?: string; // IndexedDB key for voice clips sent in AI chat
+  audioMimeType?: string;
   receiptId?: string;
   pendingEntry?: Partial<LedgerEntry> & { confidence?: number; confirmed?: boolean; cancelled?: boolean };
   pendingEntries?: DraftEntry[];

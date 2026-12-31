@@ -13,7 +13,7 @@ import {
   Search,
   Undo2,
 } from 'lucide-react';
-import type { BookScope, Language, LedgerEntry } from '../types';
+import type { BookScope, CustomBook, Language, LedgerEntry } from '../types';
 import { bsKey, formatBsMonthYear, formatBsShort, formatNumber, formatRupees, getTodayBS } from '../utils/bsCalendar';
 import { getStrings } from '../utils/i18n';
 import {
@@ -310,6 +310,8 @@ export function KhataBookScreen({
   entries,
   openingBalance,
   shopName,
+  books,
+  activeBook,
   lang,
   khataEntryLanguage,
   highlightId,
@@ -323,6 +325,8 @@ export function KhataBookScreen({
   entries: LedgerEntry[];
   openingBalance: number;
   shopName: string;
+  books?: CustomBook[];
+  activeBook?: BookScope;
   lang: Language;
   khataEntryLanguage?: Language;
   highlightId?: string;
@@ -336,9 +340,17 @@ export function KhataBookScreen({
   const s = getStrings(lang);
   const khataLang: Language = khataEntryLanguage || lang;
   const ks = getStrings(khataLang);
+  const bookList: CustomBook[] =
+    books && books.length > 0
+      ? books
+      : [
+          { id: 'shop', name: ks.shop, isDefault: true },
+          { id: 'home', name: ks.homeScope },
+        ];
+  const primaryBookId = bookList[0]?.id || 'shop';
   const todayBs = getTodayBS();
   const currentMonthKey = bsKey(todayBs.year, todayBs.month);
-  const [scope, setScope] = useState<'all' | BookScope>('shop');
+  const [scope, setScope] = useState<'all' | BookScope>(activeBook || primaryBookId);
   const [selectedMonth, setSelectedMonth] = useState<string>(currentMonthKey);
   const [viewMode, setViewMode] = useState<'simple' | 'account'>('simple');
   const [browseMode, setBrowseMode] = useState<'page' | 'scroll'>('page');
@@ -382,8 +394,8 @@ export function KhataBookScreen({
 
   const pageSize = PDF_GRID_ROWS;
   const pages = useMemo(
-    () => buildKhataPages(filtered, scope === 'home' ? 0 : openingBalance, pageSize),
-    [filtered, openingBalance, scope, pageSize]
+    () => buildKhataPages(filtered, scope === primaryBookId || scope === 'all' ? openingBalance : 0, pageSize),
+    [filtered, openingBalance, scope, primaryBookId, pageSize]
   );
 
   const initialPageIdx = useMemo(() => {
@@ -397,7 +409,10 @@ export function KhataBookScreen({
   const [pageIdx, setPageIdx] = useState<number>(initialPageIdx);
   const safeIdx = Math.min(Math.max(0, pageIdx), pages.length - 1);
   const activePage = pages[safeIdx];
-  const scopeBase = scope === 'all' ? ks.filterAll : scope === 'shop' ? ks.shop : ks.homeScope;
+  const scopeBase =
+    scope === 'all'
+      ? ks.filterAll
+      : bookList.find((b) => b.id === scope)?.name || (scope === 'home' ? ks.homeScope : ks.shop);
   const monthLabel =
     selectedMonth === 'all'
       ? ks.allMonths
@@ -475,23 +490,23 @@ export function KhataBookScreen({
         <div className="px-4 space-y-3">
           {/* Row 1: Scope chips + Pages / Scroll toggle */}
           <div className="flex items-center justify-between gap-2 no-print">
-            <div className="flex items-center gap-1.5 shrink-0">
-              {(['shop', 'home', 'all'] as const).map((sc) => (
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar min-w-0">
+              {([...bookList.map((b) => ({ id: b.id, label: b.name })), { id: 'all', label: s.filterAll }] as const).map((sc) => (
                 <button
-                  key={sc}
+                  key={sc.id}
                   type="button"
                   onClick={() => {
-                    setScope(sc);
+                    setScope(sc.id);
                     setFlipDir(null);
                     setPageIdx(9999);
                   }}
-                  className={`min-h-[34px] px-3 rounded-lg text-[12.5px] font-semibold whitespace-nowrap transition-colors ${
-                    scope === sc
+                  className={`min-h-[34px] px-3 rounded-lg text-[12.5px] font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                    scope === sc.id
                       ? 'bg-[#18181B] dark:bg-[#F4F4F6] text-white dark:text-[#111113]'
                       : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-hairline)]'
                   }`}
                 >
-                  {sc === 'all' ? s.filterAll : sc === 'shop' ? s.shop : s.homeScope}
+                  {sc.label}
                 </button>
               ))}
             </div>

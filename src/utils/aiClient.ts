@@ -1,11 +1,16 @@
 import type { AIAction, AISettings, AppStateData, DraftEntry } from '../types';
 import { buildProviderChain, getProviderPreset } from './aiProviders';
+import { getBooks, getCurrencyPreset } from './books';
 import {
   chatGeminiDirect,
   editDraftsGeminiDirect,
+  extractJsonObject,
+  keepShortReply,
   parseCaptureGeminiDirect,
+  sanitizeEntriesList,
   testGeminiDirect,
 } from './geminiDirect';
+import { createTimedAbortSignal, normalizeAudioMimeForUpload } from './queueHelpers';
 import { formatBsMonthYear, formatNumber, formatRupees, getTodayBS } from './bsCalendar';
 import { getStrings } from './i18n';
 import {
@@ -100,6 +105,32 @@ export interface CaptureAIResult {
   sawAudio?: boolean;
   failed?: boolean;
   aborted?: boolean;
+  timedOut?: boolean;
+  error?: string;
+  usedProvider?: string;
+}
+
+function dataUrlToBlob(dataUrl: string, fallbackMime = 'audio/webm'): Blob | null {
+  const split = splitDataUrl(dataUrl);
+  if (!split) return null;
+  try {
+    const bin = atob(split.base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: split.mimeType || fallbackMime });
+  } catch {
+    return null;
+  }
+}
+
+function deriveAudioTranscriptionsUrl(chatEndpoint: string): string {
+  const trimmed = chatEndpoint.trim().replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(trimmed)) {
+    return trimmed.replace(/\/chat\/completions$/i, '/audio/transcriptions');
+  }
+  return `${trimmed}/audio/transcriptions`;
 }
 
 export async function parseCaptureWithAI(params: {
@@ -108,59 +139,253 @@ export async function parseCaptureWithAI(params: {
   text?: string;
   lang: 'ne' | 'hi' | 'en';
   entryLang?: 'ne' | 'hi' | 'en';
+  currencyCode?: string;
+  currencySymbol?: string;
+  availableBooks?: Array<{ id: string; name: string }>;
+  defaultScope?: string;
   contextSummary?: string;
   aiSettings?: AISettings;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<CaptureAIResult> {
   const split = params.dataUrl ? splitDataUrl(params.dataUrl) : null;
-  const usingPrimaryGemini = params.aiSettings?.provider === 'gemini';
-  const usingBackupGemini =
-    !usingPrimaryGemini &&
-    Boolean(params.aiSettings?.backupEnabled && params.aiSettings?.backupProvider === 'gemini');
-  const geminiKey = usingPrimaryGemini
-    ? params.aiSettings!.apiKey.trim()
-    : usingBackupGemini
-    ? (params.aiSettings?.backupApiKey || '').trim()
-    : '';
-  const selectedModel = usingPrimaryGemini
-    ? params.kind === 'voice'
-      ? params.aiSettings?.audioModel || params.aiSettings?.model || 'gemini-2.5-flash'
-      : params.aiSettings?.photoModel || params.aiSettings?.model || 'gemini-2.5-flash'
-    : params.kind === 'voice'
-    ? params.aiSettings?.backupAudioModel || params.aiSettings?.backupModel || 'gemini-2.5-flash'
-    : params.aiSettings?.backupPhotoModel || params.aiSettings?.backupModel || 'gemini-2.5-flash';
-  if (!geminiKey) {
-    return { entries: [], entry: null, reply: '', failed: true };
+  const aiSettings = params.aiSettings;
+  if (!aiSettings || !aiSettings.enabled) {
+    return { entries: [], entry: null, reply: '', failed: true, error: 'AI is turned off' };
   }
-  const data = await parseCaptureGeminiDirect({
-    apiKey: geminiKey,
-    model: selectedModel,
-    kind: params.kind,
-    mimeType: split?.mimeType,
-    dataBase64: split?.base64,
-    text: params.text?.trim() || '',
-    lang: params.lang,
-    entryLang: params.entryLang || 'ne',
-    contextSummary: params.contextSummary || '',
-    signal: params.signal,
-  });
-  if (data.aborted) {
-    return { entries: [], entry: null, reply: '', aborted: true };
+  const chain = buildProviderChain(aiSettings);
+  if (chain.length === 0) {
+    return { entries: [], entry: null, reply: '', failed: true, error: 'Add your AI API key in Settings' };
   }
-  if (!data.ok) {
-    return { entries: [], entry: null, reply: '', failed: true };
+
+  const timed = createTimedAbortSignal(params.timeoutMs ?? 35_000, params.signal);
+  const langLabel = params.lang === 'hi' ? 'Hindi' : params.lang === 'en' ? 'English' : 'Nepali';
+  const entryLangLabel = params.entryLang === 'hi' ? 'Hindi' : params.entryLang === 'en' ? 'English' : 'Nepali';
+  const booksList = params.availableBooks && params.availableBooks.length > 0
+    ? params.availableBooks
+    : [{ id: 'shop', name: 'Shop' }, { id: 'home', name: 'Home' }];
+  const allowedScopes = booksList.map((b) => b.id);
+  const fallbackScope = params.defaultScope && allowedScopes.includes(params.defaultScope)
+    ? params.defaultScope
+    : allowedScopes[0] || 'shop';
+  const isAudio = params.kind === 'voice' && Boolean(split?.mimeType?.startsWith('audio/'));
+  const isImage = !isAudio && Boolean(split?.mimeType?.startsWith('image/'));
+  let lastError = '';
+  let transcriptSoFar = (params.text || '').trim();
+
+  try {
+    for (const target of chain) {
+      if (timed.signal.aborted) {
+        return {
+          entries: [],
+          entry: null,
+          reply: '',
+          failed: !params.signal?.aborted,
+          aborted: Boolean(params.signal?.aborted),
+          timedOut: timed.didTimeout(),
+          error: timed.didTimeout() ? 'Request timed out' : undefined,
+        };
+      }
+
+      if (target.provider === 'gemini') {
+        const selectedModel = isAudio ? target.audioModel : isImage ? target.photoModel : target.model;
+        const data = await parseCaptureGeminiDirect({
+          apiKey: target.apiKey,
+          model: selectedModel,
+          kind: params.kind,
+          mimeType: split?.mimeType,
+          dataBase64: split?.base64,
+          text: transcriptSoFar,
+          lang: params.lang,
+          entryLang: params.entryLang || 'ne',
+          currencyCode: params.currencyCode,
+          currencySymbol: params.currencySymbol,
+          availableBooks: booksList,
+          defaultScope: fallbackScope,
+          contextSummary: params.contextSummary || '',
+          signal: timed.signal,
+        });
+        if (data.aborted) {
+          return {
+            entries: [],
+            entry: null,
+            reply: '',
+            failed: !params.signal?.aborted,
+            aborted: Boolean(params.signal?.aborted),
+            timedOut: timed.didTimeout(),
+            error: timed.didTimeout() ? 'Request timed out' : undefined,
+          };
+        }
+        if (data.ok) {
+          const validEntries = data.entries
+            .filter((e) => typeof e?.amount === 'number' && e.amount > 0)
+            .map((e, idx) => ({ ...e, draftId: `d_${Date.now()}_${idx}` }));
+          return {
+            entries: validEntries,
+            entry: validEntries[0] || null,
+            reply: data.reply || '',
+            transcript: data.transcript || transcriptSoFar || undefined,
+            sawImage: Boolean(data.sawImage),
+            sawAudio: Boolean(data.sawAudio),
+            usedProvider: target.label,
+          };
+        }
+        lastError = data.error || `${target.label} failed`;
+        continue;
+      }
+
+      // OpenAI-compatible path (OpenAI, Groq, OpenRouter, DeepSeek, Custom)
+      try {
+        let localTranscript = transcriptSoFar;
+        let sawAudio = false;
+
+        if (isAudio && params.dataUrl) {
+          const canWhisper = target.provider === 'openai' || target.provider === 'groq';
+          if (canWhisper) {
+            const norm = normalizeAudioMimeForUpload(split?.mimeType);
+            const blob = dataUrlToBlob(params.dataUrl, norm.mimeType);
+            if (!blob) {
+              lastError = 'Invalid audio clip';
+              continue;
+            }
+            const whisperModel =
+              /whisper/i.test(target.audioModel)
+                ? target.audioModel
+                : target.provider === 'groq'
+                ? 'whisper-large-v3-turbo'
+                : 'whisper-1';
+            const fd = new FormData();
+            fd.append('file', blob, `voice.${norm.extension}`);
+            fd.append('model', whisperModel);
+            fd.append('language', params.lang === 'hi' ? 'hi' : params.lang === 'en' ? 'en' : 'ne');
+            const trRes = await fetch(deriveAudioTranscriptionsUrl(target.endpointUrl), {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${target.apiKey}` },
+              signal: timed.signal,
+              body: fd,
+            });
+            if (!trRes.ok) {
+              lastError = `${target.label} audio HTTP ${trRes.status}`;
+              continue;
+            }
+            const trPayload = (await trRes.json().catch(() => ({}))) as { text?: string };
+            const spoken = (trPayload.text || '').trim();
+            if (spoken) {
+              localTranscript = localTranscript ? `${localTranscript} ${spoken}` : spoken;
+              transcriptSoFar = localTranscript;
+              sawAudio = true;
+            } else {
+              return {
+                entries: [],
+                entry: null,
+                reply: '',
+                transcript: localTranscript || undefined,
+                sawAudio: true,
+                usedProvider: target.label,
+              };
+            }
+          } else if (!localTranscript) {
+            lastError = `${target.label} audio needs Gemini or Groq/OpenAI`;
+            continue;
+          }
+        }
+
+        const scopePipe = allowedScopes.join('|');
+        const booksDesc = booksList.map((b) => `"${b.id}" (${b.name})`).join(', ');
+        const currencyLabel = `${params.currencyCode || 'NPR'} (${params.currencySymbol || 'रु'})`;
+        const sysPrompt = [
+          `You are a simple everyday expense ledger helper inside Dukaan Khata. Keep "reply" in ${langLabel} (max 1 tiny sentence).`,
+          `Write every entry's "note" and "personName" strictly in ${entryLangLabel} (2-4 plain words).`,
+          `Currency: ${currencyLabel}. Books: ${booksDesc}. Default book: "${fallbackScope}".`,
+          `Return STRICT JSON only: {"entries":[{"amount":number,"type":"income|expense|udhari_given|udhari_taken|udhari_repaid_in|udhari_repaid_out","scope":"${scopePipe}","category":"sales|stock|rent|utilities|transport|food|salary|packing|other|tailoring|commission|other_in","note":"...","personName":"","confidence":0.9}],"reply":"..."}`,
+        ].join('\n');
+
+        const userContent =
+          isImage && params.dataUrl
+            ? [
+                {
+                  type: 'text',
+                  text: localTranscript
+                    ? `Extra note: "${localTranscript}". Read all items from this bill photo into entries[].`
+                    : 'Read every transaction clearly visible in this bill photo into entries[].',
+                },
+                { type: 'image_url', image_url: { url: params.dataUrl } },
+              ]
+            : localTranscript || 'No text provided.';
+
+        const res = await fetch(target.endpointUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${target.apiKey}`,
+          },
+          signal: timed.signal,
+          body: JSON.stringify({
+            model: isImage ? target.photoModel : target.model,
+            messages: [
+              { role: 'system', content: sysPrompt },
+              { role: 'user', content: userContent },
+            ],
+            temperature: 0.2,
+            max_tokens: 700,
+          }),
+        });
+        if (!res.ok) {
+          lastError = `${target.label} HTTP ${res.status}`;
+          continue;
+        }
+        const payload = (await res.json().catch(() => ({}))) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const raw = payload?.choices?.[0]?.message?.content?.trim() || '';
+        const parsed = extractJsonObject(raw);
+        const validEntries = sanitizeEntriesList(parsed?.entries, {
+          allowedScopes,
+          defaultScope: fallbackScope,
+        }).map((e, idx) => ({
+          ...e,
+          draftId: `d_${Date.now()}_${idx}`,
+        }));
+        const reply = keepShortReply(
+          parsed?.reply,
+          validEntries.length > 0 ? `Found ${validEntries.length}.` : ''
+        );
+        return {
+          entries: validEntries,
+          entry: validEntries[0] || null,
+          reply,
+          transcript: localTranscript || undefined,
+          sawImage: isImage,
+          sawAudio,
+          usedProvider: target.label,
+        };
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return {
+            entries: [],
+            entry: null,
+            reply: '',
+            failed: !params.signal?.aborted,
+            aborted: Boolean(params.signal?.aborted),
+            timedOut: timed.didTimeout(),
+            error: timed.didTimeout() ? 'Request timed out' : undefined,
+          };
+        }
+        lastError = err instanceof Error ? err.message.slice(0, 120) : `${target.label} error`;
+      }
+    }
+
+    return {
+      entries: [],
+      entry: null,
+      reply: '',
+      transcript: transcriptSoFar || undefined,
+      failed: true,
+      error: lastError || 'AI could not read this item',
+    };
+  } finally {
+    timed.cleanup();
   }
-  const validEntries = data.entries
-    .filter((e) => typeof e?.amount === 'number' && e.amount > 0)
-    .map((e, idx) => ({ ...e, draftId: `d_${Date.now()}_${idx}` }));
-  return {
-    entries: validEntries,
-    entry: validEntries[0] || null,
-    reply: data.reply || '',
-    transcript: data.transcript,
-    sawImage: Boolean(data.sawImage),
-    sawAudio: Boolean(data.sawAudio),
-  };
 }
 
 export async function editDraftsWithAI(params: {
@@ -217,6 +442,7 @@ export async function editDraftsWithAI(params: {
 
 export interface KhataAIResult {
   reply: string;
+  transcript?: string;
   usedLocal: boolean;
   usedProvider?: string;
   usedBackup?: boolean;
@@ -243,8 +469,14 @@ export interface KhataAIResult {
 
 export function buildContextSummary(state: AppStateData): string {
   const todayBs = getTodayBS();
-  const shop = getMonthTotals(state.entries, todayBs.year, todayBs.month, 'shop');
-  const home = getMonthTotals(state.entries, todayBs.year, todayBs.month, 'home');
+  const books = getBooks(state.settings, state.settings.language);
+  const currency = getCurrencyPreset(state.settings.currencyCode);
+  const curSym = state.settings.currencySymbol || currency.symbol;
+  const primaryBookId = books[0]?.id || 'shop';
+  const bookTotalsLines = books.map((b) => {
+    const t = getMonthTotals(state.entries, todayBs.year, todayBs.month, b.id);
+    return `${b.id}(${b.name}): in=${t.income}, out=${t.expense}, net=${t.net}`;
+  });
   const cash = getCashInHand(state.entries, state.settings.openingBalance);
   const udhari = getUdhariSummaries(state.entries).map(
     (u) => `${u.personName}: ${u.netOwedToMe}`
@@ -253,16 +485,16 @@ export function buildContextSummary(state: AppStateData): string {
     state.entries,
     todayBs.year,
     todayBs.month,
-    'shop',
+    primaryBookId,
     'expense'
   ).map((c) => `${c.category}=${c.amount} (${c.pct}%)`);
-  const profit = getProfitInsights(state.entries, todayBs.year, todayBs.month, 'shop');
+  const profit = getProfitInsights(state.entries, todayBs.year, todayBs.month, primaryBookId);
   const recentLines = [...state.entries]
     .sort((a, b) => b.createdAt - a.createdAt)
-    .slice(0, 25)
+    .slice(0, 30)
     .map(
       (e) =>
-        `[id=${e.id}] ${e.bsYear}-${e.bsMonth}-${e.bsDay} ${e.scope} ${e.type} Rs.${e.amount} "${e.note}"${
+        `[id=${e.id}] ${e.bsYear}-${e.bsMonth}-${e.bsDay} ${e.scope} ${e.type} ${curSym}${e.amount} "${e.note}"${
           e.personName ? ` person="${e.personName}"` : ''
         }`
     );
@@ -271,28 +503,30 @@ export function buildContextSummary(state: AppStateData): string {
     .map((r) => `${r.bsKey}: in=${r.shopIncome} out=${r.shopExpense} net=${r.shopNet} (${r.entryCount} entries)`);
   const binLines = (state.recycleBin || [])
     .slice(0, 15)
-    .map((b) => `[id=${b.id}] ${b.entry.type} Rs.${b.entry.amount} "${b.entry.note}" (${b.reason || 'manual'})`);
+    .map((b) => `[id=${b.id}] ${b.entry.type} ${curSym}${b.entry.amount} "${b.entry.note}" (${b.reason || 'manual'})`);
   const queueLines = (state.queue || [])
     .slice(0, 10)
     .map((q) => `[id=${q.id}] ${q.kind} status=${q.status} "${q.label}"`);
   const recLines = (state.recurring || [])
-    .map((r) => `[id=${r.id}] "${r.title}" Rs.${r.amount} ${r.category} day=${r.dayOfMonth} active=${r.active}`);
+    .map((r) => `[id=${r.id}] "${r.title}" ${curSym}${r.amount} ${r.category} day=${r.dayOfMonth} active=${r.active}`);
   const goalLines = (state.goals || [])
     .map((g) => `[id=${g.id}] "${g.title}" ${g.saved}/${g.target}`);
   const tplLines = (state.templates || [])
-    .map((t) => `[id=${t.id}] "${t.label}" ${t.type} Rs.${t.amount}`);
+    .map((t) => `[id=${t.id}] "${t.label}" ${t.type} ${curSym}${t.amount}`);
   const actLines = (state.activityLog || [])
     .slice(0, 8)
-    .map((a) => `${a.category}:${a.action} "${a.title}"${a.amount ? ` Rs.${a.amount}` : ''}`);
+    .map((a) => `${a.category}:${a.action} "${a.title}"${a.amount ? ` ${curSym}${a.amount}` : ''}`);
 
   return [
-    `BS Date: ${todayBs.year}-${todayBs.month}-${todayBs.day} (${formatBsMonthYear(todayBs.year, todayBs.month, 'en')})`,
+    `Date: ${todayBs.year}-${todayBs.month}-${todayBs.day} (${formatBsMonthYear(todayBs.year, todayBs.month, 'en')})`,
+    `Currency: ${currency.code} (${curSym})`,
+    `Books: ${books.map((b) => `${b.id}="${b.name}"`).join(', ')}`,
     `App Settings: theme=${state.settings.theme}, language=${state.settings.language}, khataEntryLanguage=${state.settings.khataEntryLanguage || 'ne'}, largeText=${Boolean(state.settings.largeText)}, pinLock=${state.settings.pinEnabled}, autoAcceptChat=${Boolean(state.settings.ai.autoAccept)}, autoAcceptVoice=${Boolean(state.settings.ai.autoAcceptVoice)}, autoAcceptCamera=${Boolean(state.settings.ai.autoAcceptCamera)}, autoAcceptUpload=${Boolean(state.settings.ai.autoAcceptUpload)}`,
     `AI Config: provider=${state.settings.ai.provider}, model=${state.settings.ai.model}, backup=${Boolean(state.settings.ai.backupEnabled)}`,
-    `Shop: name="${state.settings.shopName}", owner="${state.settings.ownerName}", phone="${state.settings.shopPhone}", address="${state.settings.shopAddress}", openingBalance=${state.settings.openingBalance}, dailyReminder=${state.settings.reminders.dailyEnabled ? state.settings.reminders.dailyTime : 'off'}, udhariReminder=${state.settings.reminders.udhariEnabled ? state.settings.reminders.udhariTime : 'off'}`,
-    `Totals (${formatBsMonthYear(todayBs.year, todayBs.month, 'en')}): shopIn=${shop.income}, shopOut=${shop.expense}, shopNet=${shop.net}, profit=${profit.totalProfit} (${profit.marginPct}%), homeIn=${home.income}, homeOut=${home.expense}, cashInHand=${cash}, totalEntries=${state.entries.length}`,
-    `Top Shop Expenses: ${expCats.join(', ') || 'none'}`,
-    `Udhari Balances (positive=owes shop): ${udhari.join(', ') || 'none'}`,
+    `Profile: name="${state.settings.shopName}", owner="${state.settings.ownerName}", phone="${state.settings.shopPhone}", address="${state.settings.shopAddress}", openingBalance=${state.settings.openingBalance}, dailyReminder=${state.settings.reminders.dailyEnabled ? state.settings.reminders.dailyTime : 'off'}, udhariReminder=${state.settings.reminders.udhariEnabled ? state.settings.reminders.udhariTime : 'off'}`,
+    `Book Totals (${formatBsMonthYear(todayBs.year, todayBs.month, 'en')}): ${bookTotalsLines.join(' | ')} | cashInHand=${cash}, profit=${profit.totalProfit} (${profit.marginPct}%), totalEntries=${state.entries.length}`,
+    `Top Expenses (${primaryBookId}): ${expCats.join(', ') || 'none'}`,
+    `Credit/Udhari Balances (positive=owes user): ${udhari.join(', ') || 'none'}`,
     `Budgets: ${state.budgets.map((b) => `${b.category}=${b.limit}`).join(', ') || 'none'}`,
     `Goals: ${goalLines.join(', ') || 'none'}`,
     `Recurring Bills: ${recLines.join(', ') || 'none'}`,
@@ -308,9 +542,16 @@ export function buildContextSummary(state: AppStateData): string {
 export async function runKhataAssistant(
   userText: string,
   state: AppStateData,
-  media?: { imageDataUrl?: string; receiptId?: string },
+  media?: {
+    imageDataUrl?: string;
+    receiptId?: string;
+    audioDataUrl?: string;
+    audioMediaKey?: string;
+    audioMimeType?: string;
+  },
   history?: Array<{ role: 'user' | 'assistant'; text: string }>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  defaultScope?: string
 ): Promise<KhataAIResult> {
   if (signal?.aborted) {
     return { reply: getStrings(state.settings.language).aiStopped, usedLocal: true, aborted: true };
@@ -318,13 +559,23 @@ export async function runKhataAssistant(
   const lang = state.settings.language;
   const s = getStrings(lang);
   const todayBs = getTodayBS();
+  const books = getBooks(state.settings, lang);
+  const allowedScopes = books.map((b) => b.id);
+  const activeScope =
+    defaultScope && allowedScopes.includes(defaultScope)
+      ? defaultScope
+      : allowedScopes[0] || 'shop';
+  const currency = getCurrencyPreset(state.settings.currencyCode);
+  const currencySymbol = state.settings.currencySymbol || currency.symbol;
   const lower = userText.toLowerCase().trim();
-  const shopTotals = getMonthTotals(state.entries, todayBs.year, todayBs.month, 'shop');
+  const activeTotals = getMonthTotals(state.entries, todayBs.year, todayBs.month, activeScope);
   const hasImage = Boolean(media?.imageDataUrl);
+  const hasAudio = Boolean(media?.audioDataUrl);
   const imageParts = media?.imageDataUrl ? splitDataUrl(media.imageDataUrl) : null;
+  const audioParts = media?.audioDataUrl ? splitDataUrl(media.audioDataUrl) : null;
 
-  // Instant deterministic local app commands (works even offline!)
-  if (!hasImage) {
+  // Instant deterministic local app commands (only when no photo or audio clip is attached!)
+  if (!hasImage && !hasAudio) {
     if (/^(undo|undo last|फिर्ता|अघिल्लो फिर्ता|पीछे जाओ)$/.test(lower)) {
       return { reply: s.undoneToast, usedLocal: true, action: { kind: 'undo' } };
     }
@@ -463,7 +714,7 @@ export async function runKhataAssistant(
     }
 
     // What-If calculation
-    const whatIf = parseWhatIfQuery(userText, shopTotals.income);
+    const whatIf = parseWhatIfQuery(userText, activeTotals.income);
     if (whatIf) {
       const reply =
         lang === 'ne'
@@ -476,7 +727,7 @@ export async function runKhataAssistant(
 
     // Forecast query
     if (/forecast|predict|अनुमान|भविष्य|अगले महीने|अर्को महिना/.test(lower)) {
-      const forecast = calculateForecast(state.entries, todayBs.year, todayBs.month, 'shop');
+      const forecast = calculateForecast(state.entries, todayBs.year, todayBs.month, activeScope);
       if (!forecast) return { reply: s.aiNotEnoughForecast, usedLocal: true };
       const reply =
         lang === 'ne'
@@ -491,7 +742,7 @@ export async function runKhataAssistant(
     const isQuestion = /\?|कति|कितना|how\s+much|how\s+many|what\s+is|tell\s+me|check\b|total\b|जम्मा|कुल|बचेको|देखाऊ|बताऊ|भन्नुहोस्/.test(lower);
     if (isQuestion) {
       if (/profit|नाफा|लाभ/.test(lower)) {
-        const p = getProfitInsights(state.entries, todayBs.year, todayBs.month, 'shop');
+        const p = getProfitInsights(state.entries, todayBs.year, todayBs.month, activeScope);
         const reply =
           lang === 'ne'
             ? `यो महिनाको नाफा ${formatRupees(p.totalProfit, lang)} छ।`
@@ -524,10 +775,10 @@ export async function runKhataAssistant(
       }
       const reply =
         lang === 'ne'
-          ? `${formatBsMonthYear(todayBs.year, todayBs.month, lang)}: आय ${formatRupees(shopTotals.income, lang)}, खर्च ${formatRupees(shopTotals.expense, lang)}।`
+          ? `${formatBsMonthYear(todayBs.year, todayBs.month, lang)}: आय ${formatRupees(activeTotals.income, lang)}, खर्च ${formatRupees(activeTotals.expense, lang)}।`
           : lang === 'hi'
-          ? `${formatBsMonthYear(todayBs.year, todayBs.month, lang)}: आय ${formatRupees(shopTotals.income, lang)}, खर्च ${formatRupees(shopTotals.expense, lang)}।`
-          : `${formatBsMonthYear(todayBs.year, todayBs.month, lang)}: ${formatRupees(shopTotals.income, lang)} in, ${formatRupees(shopTotals.expense, lang)} out.`;
+          ? `${formatBsMonthYear(todayBs.year, todayBs.month, lang)}: आय ${formatRupees(activeTotals.income, lang)}, खर्च ${formatRupees(activeTotals.expense, lang)}।`
+          : `${formatBsMonthYear(todayBs.year, todayBs.month, lang)}: ${formatRupees(activeTotals.income, lang)} in, ${formatRupees(activeTotals.expense, lang)} out.`;
       return { reply, usedLocal: true };
     }
   }
@@ -536,10 +787,15 @@ export async function runKhataAssistant(
   if (state.settings.ai.enabled) {
     const chain = buildProviderChain(state.settings.ai);
     const contextSummary = buildContextSummary(state);
-    const recentHistory = (history || state.aiMessages)
-      .slice(-12)
+    // Keep the FULL running conversation of the active chat (never truncate to 8-12 messages!)
+    // When user clicks "New Chat", history is [] so memory starts completely fresh.
+    const fullHistory = (history || state.aiMessages)
+      .slice(-60)
       .map((m) => ({ role: m.role, text: m.text }));
     const entryLang = state.settings.khataEntryLanguage || 'ne';
+    const scopePipe = allowedScopes.join('|');
+    const booksDesc = books.map((b) => `"${b.id}" (${b.name})`).join(', ');
+    let transcriptFromAudio = '';
 
     for (const target of chain) {
       if (signal?.aborted) {
@@ -547,17 +803,23 @@ export async function runKhataAssistant(
       }
 
       if (target.provider === 'gemini') {
-        const geminiModel = imageParts ? target.photoModel : target.model;
+        const geminiModel = hasAudio ? target.audioModel : imageParts ? target.photoModel : target.model;
         const data = await chatGeminiDirect({
           apiKey: target.apiKey,
           model: geminiModel,
-          userText,
+          userText: userText || transcriptFromAudio,
           lang,
           entryLang,
+          currencyCode: currency.code,
+          currencySymbol,
+          availableBooks: books,
+          defaultScope: activeScope,
           contextSummary,
-          history: recentHistory,
+          history: fullHistory,
           imageMimeType: imageParts?.mimeType,
           imageBase64: imageParts?.base64,
+          audioMimeType: audioParts?.mimeType || media?.audioMimeType,
+          audioBase64: audioParts?.base64,
           signal,
         });
         if (data.aborted) {
@@ -568,11 +830,13 @@ export async function runKhataAssistant(
             .filter((e) => typeof e?.amount === 'number' && e.amount > 0)
             .map((e, idx) => ({
               ...e,
+              scope: e.scope || activeScope,
               draftId: `d_${Date.now()}_${idx}`,
-              receiptId: e.receiptId || media?.receiptId,
+              receiptId: e.receiptId || media?.receiptId || media?.audioMediaKey,
             }));
           return {
             reply: data.reply || (entries.length > 0 ? s.foundEntries.replace('{n}', String(entries.length)) : 'OK'),
+            transcript: data.transcript || transcriptFromAudio || undefined,
             usedLocal: false,
             usedProvider: target.label,
             usedBackup: target.isBackup,
@@ -583,27 +847,68 @@ export async function runKhataAssistant(
         }
       } else {
         try {
+          let effectiveText = (userText || transcriptFromAudio).trim();
+          if (hasAudio && media?.audioDataUrl && !transcriptFromAudio) {
+            const canWhisper = target.provider === 'openai' || target.provider === 'groq';
+            if (canWhisper) {
+              const norm = normalizeAudioMimeForUpload(audioParts?.mimeType || media.audioMimeType);
+              const blob = dataUrlToBlob(media.audioDataUrl, norm.mimeType);
+              if (blob) {
+                const whisperModel = /whisper/i.test(target.audioModel)
+                  ? target.audioModel
+                  : target.provider === 'groq'
+                  ? 'whisper-large-v3-turbo'
+                  : 'whisper-1';
+                const fd = new FormData();
+                fd.append('file', blob, `voice.${norm.extension}`);
+                fd.append('model', whisperModel);
+                fd.append('language', lang === 'hi' ? 'hi' : lang === 'en' ? 'en' : 'ne');
+                const trRes = await fetch(deriveAudioTranscriptionsUrl(target.endpointUrl), {
+                  method: 'POST',
+                  headers: { Authorization: `Bearer ${target.apiKey}` },
+                  signal,
+                  body: fd,
+                });
+                if (trRes.ok) {
+                  const trPayload = (await trRes.json().catch(() => ({}))) as { text?: string };
+                  const spoken = (trPayload.text || '').trim();
+                  if (spoken) {
+                    transcriptFromAudio = spoken;
+                    effectiveText = effectiveText ? `${effectiveText} ${spoken}` : spoken;
+                  }
+                } else {
+                  continue;
+                }
+              }
+            } else if (!effectiveText) {
+              continue;
+            }
+          }
+
           const sysPrompt = [
-            `You are a concise shop ledger assistant with FULL app control inside Dukaan Khata. Reply in ${lang === 'hi' ? 'Hindi' : lang === 'en' ? 'English' : 'Nepali'} with 1 short plain sentence (max 15 words).`,
-            `Write entry notes and personName in ${entryLang === 'hi' ? 'Hindi' : entryLang === 'en' ? 'English' : 'Nepali'} (2-4 plain words).`,
-            `Return STRICT JSON only: {"reply":"...","entries":[{"amount":number,"type":"income|expense|udhari_given|udhari_taken|udhari_repaid_in|udhari_repaid_out","scope":"shop|home","category":"sales|stock|rent|utilities|transport|food|salary|packing|other|tailoring|commission|other_in","note":"...","personName":"","confidence":0.9}],"action":{"kind":"none|add_entries|edit_entry|delete_entry|restore_entry|empty_recycle_bin|record_repayment|navigate|set_theme|set_language|set_khata_language|set_large_text|set_ai_auto_accept|set_shop_details|set_opening_balance|set_daily_reminder|set_budget|add_goal|delete_goal|add_recurring|toggle_recurring|delete_recurring|post_due_recurring|add_template|delete_template|close_day|open_add_entry|open_capture|new_chat|clear_chat|undo|redo"}}`,
+            `You are a concise everyday expense & ledger assistant with FULL app control inside Dukaan Khata. Reply in ${lang === 'hi' ? 'Hindi' : lang === 'en' ? 'English' : 'Nepali'} with 1 to 2 short plain sentences. Never use em-dashes or hyphens to join sentences.`,
+            `Write entry notes and personName in ${entryLang === 'hi' ? 'Hindi' : entryLang === 'en' ? 'English' : 'Nepali'} (2 to 4 plain words).`,
+            `Currency: ${currency.code} (${currencySymbol}). Books: ${booksDesc}.`,
+            `Smart book rule: Decide the right book using common sense from the message, photo, audio, and chat history (groceries/milk/home bills/family -> home or personal; sales/stock/customer/shop rent -> shop or business; seeds/fertilizer -> farm; trip/hotel -> travel). If there are 2+ books and it is genuinely unclear which book an entry belongs to, return "entries": [] and "action": {"kind":"none"} and briefly ask the user which book to put it in (listing the likely names). When the user replies with the book in the next turn, recall the entry from chat history and create it right away! Only default to "${activeScope}" when there is just 1 book.`,
+            `You have the full conversation history of this active chat below. Use it for follow-up questions.`,
+            `Return STRICT JSON only: {"reply":"...","entries":[{"amount":number,"type":"income|expense|udhari_given|udhari_taken|udhari_repaid_in|udhari_repaid_out","scope":"${scopePipe}","category":"sales|stock|rent|utilities|transport|food|salary|packing|other|tailoring|commission|other_in","note":"...","personName":"","confidence":0.9}],"action":{"kind":"none|add_entries|edit_entry|delete_entry|restore_entry|empty_recycle_bin|record_repayment|navigate|set_theme|set_language|set_khata_language|set_large_text|set_ai_auto_accept|set_shop_details|set_opening_balance|set_daily_reminder|set_budget|add_goal|delete_goal|add_recurring|toggle_recurring|delete_recurring|post_due_recurring|add_template|delete_template|close_day|open_add_entry|open_capture|new_chat|clear_chat|undo|redo"}}`,
             `Live state:\n${contextSummary}`,
           ].join('\n');
 
           const messages: Array<{ role: string; content: string | Array<{ type: string; text?: string; image_url?: { url: string } }> }> = [
             { role: 'system', content: sysPrompt },
-            ...recentHistory.slice(-8).map((m) => ({ role: m.role, content: m.text })),
+            ...fullHistory.slice(-30).map((m) => ({ role: m.role, content: m.text })),
           ];
           if (hasImage && media?.imageDataUrl) {
             messages.push({
               role: 'user',
               content: [
-                { type: 'text', text: userText || 'Read this bill photo and extract entries.' },
+                { type: 'text', text: effectiveText || 'Read this bill photo and extract entries.' },
                 { type: 'image_url', image_url: { url: media.imageDataUrl } },
               ],
             });
           } else {
-            messages.push({ role: 'user', content: userText });
+            messages.push({ role: 'user', content: effectiveText || 'Listen and respond.' });
           }
 
           const res = await fetch(target.endpointUrl, {
@@ -617,7 +922,7 @@ export async function runKhataAssistant(
               model: hasImage ? target.photoModel : target.model,
               messages,
               temperature: 0.2,
-              max_tokens: 500,
+              max_tokens: 600,
             }),
           });
           if (res.ok) {
@@ -625,32 +930,28 @@ export async function runKhataAssistant(
               choices?: Array<{ message?: { content?: string } }>;
             };
             const raw = payload?.choices?.[0]?.message?.content?.trim() || '';
-            const jsonMatch = raw.match(/\{[\s\S]*\}/);
-            let parsed: { reply?: string; entries?: DraftEntry[]; action?: AIAction } = {};
-            if (jsonMatch) {
-              try {
-                parsed = JSON.parse(jsonMatch[0]);
-              } catch {
-                parsed = { reply: raw.slice(0, 140) };
-              }
-            } else {
-              parsed = { reply: raw.slice(0, 140) };
-            }
-            const entries = (Array.isArray(parsed.entries) ? parsed.entries : [])
-              .filter((e) => typeof e?.amount === 'number' && e.amount > 0)
-              .map((e, idx) => ({
-                ...e,
-                draftId: `d_${Date.now()}_${idx}`,
-                receiptId: e.receiptId || media?.receiptId,
-              }));
+            const parsed = extractJsonObject(raw) || { reply: raw.slice(0, 180) };
+            const entries = sanitizeEntriesList(parsed.entries, {
+              allowedScopes,
+              defaultScope: activeScope,
+            }).map((e, idx) => ({
+              ...e,
+              draftId: `d_${Date.now()}_${idx}`,
+              receiptId: e.receiptId || media?.receiptId || media?.audioMediaKey,
+            }));
+            const replyText = keepShortReply(
+              parsed.reply,
+              entries.length > 0 ? s.foundEntries.replace('{n}', String(entries.length)) : 'OK'
+            );
             return {
-              reply: parsed.reply || (entries.length > 0 ? s.foundEntries.replace('{n}', String(entries.length)) : 'OK'),
+              reply: replyText,
+              transcript: transcriptFromAudio || undefined,
               usedLocal: false,
               usedProvider: target.label,
               usedBackup: target.isBackup,
               pendingEntries: entries.length > 0 ? entries : undefined,
               pendingEntry: entries.length === 1 ? entries[0] : undefined,
-              action: parsed.action,
+              action: parsed.action as AIAction | undefined,
             };
           }
         } catch (err) {
@@ -670,8 +971,9 @@ export async function runKhataAssistant(
   if (localParsed.length > 0) {
     const drafts: DraftEntry[] = localParsed.map((p, idx) => ({
       ...p,
+      scope: p.scope || activeScope,
       draftId: `d_${Date.now()}_${idx}`,
-      receiptId: media?.receiptId,
+      receiptId: media?.receiptId || media?.audioMediaKey,
     }));
     const firstAmt = drafts[0].amount || 0;
     const reply =
@@ -692,13 +994,13 @@ export async function runKhataAssistant(
   }
 
   return {
-    reply: hasImage
+    reply: hasImage || hasAudio
       ? s.aiReadFailed
       : lang === 'ne'
-      ? 'रकमसहित लेख्नुहोस्, वा बिल फोटो पठाउनुहोस्।'
+      ? 'रकमसहित लेख्नुहोस्, बोल्नुहोस्, वा बिल फोटो पठाउनुहोस्।'
       : lang === 'hi'
-      ? 'रकम लिखें, या बिल की फोटो भेजें।'
-      : 'Type an entry with an amount, or attach a bill photo.',
+      ? 'रकम लिखें, बोलें, या बिल की फोटो भेजें।'
+      : 'Type an entry, record audio, or attach a bill photo.',
     usedLocal: true,
   };
 }

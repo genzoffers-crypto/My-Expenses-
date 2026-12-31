@@ -23,6 +23,7 @@ import type {
   AppRoute,
   AppSettings,
   AppStateData,
+  BookScope,
   CategoryBudget,
   ChatSession,
   DeletedEntryRecord,
@@ -54,7 +55,8 @@ import { SettingsScreen } from './components/SettingsScreen';
 import { HistoryScreen, MonthReportScreen, UdhariScreen } from './components/UdhariHistoryReports';
 import { useOnlineStatus } from './hooks/usePWA';
 import { appendActivity, createActivityItem } from './utils/activityLog';
-import { bsKey, bsToAd, getTodayBS } from './utils/bsCalendar';
+import { getBooks } from './utils/books';
+import { bsKey, bsToAd, getTodayBS, setActiveCurrency } from './utils/bsCalendar';
 import {
   pullCloudSnapshot,
   subscribeToUserEntries,
@@ -65,6 +67,7 @@ import { createHistoryStack, pushHistory, redoHistory, undoHistory } from './uti
 import { getStrings } from './utils/i18n';
 import { parseCaptureWithAI, runKhataAssistant } from './utils/aiClient';
 import { buildProviderChain } from './utils/aiProviders';
+import { canProcessQueueWithAI, shouldAutoProcessQueueItem } from './utils/queueHelpers';
 import {
   buildMonthReportSnapshot,
   buildSmartNotifications,
@@ -249,6 +252,26 @@ export default function App() {
 
   const s = getStrings(state.settings.language);
   const activeUid = user?.uid ?? null;
+
+  // Keep active global currency symbol/code synced across formatters immediately & on changes
+  setActiveCurrency(state.settings.currencyCode, state.settings.currencySymbol);
+  useEffect(() => {
+    setActiveCurrency(state.settings.currencyCode, state.settings.currencySymbol);
+  }, [state.settings.currencyCode, state.settings.currencySymbol]);
+
+  const appBooks = useMemo(
+    () => getBooks(state.settings, state.settings.language),
+    [state.settings]
+  );
+  const [activeBook, setActiveBook] = useState<BookScope>(() => {
+    const initialBooks = getBooks(state.settings, state.settings.language);
+    return initialBooks[0]?.id || 'shop';
+  });
+  const safeActiveBook = appBooks.some((b) => b.id === activeBook)
+    ? activeBook
+    : appBooks[0]?.id || 'shop';
+  const activeBookRef = useRef<BookScope>(safeActiveBook);
+  activeBookRef.current = safeActiveBook;
 
   // Ask browser for persistent storage once so offline data isn't easily evicted
   useEffect(() => {
@@ -701,8 +724,11 @@ export default function App() {
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-color-scheme: dark)').matches);
 
-  // Auto-process offline voice/photo queue when online (saves drafts for Khata-copy preview or auto-accepts)
+  // Auto-process offline voice/photo queue when online & AI ready (supports pause/resume + abort + all providers)
   const queueSyncingRef = useRef<Set<string>>(new Set());
+  const queueAbortMapRef = useRef<Map<string, AbortController>>(new Map());
+  const captureCloseRef = useRef<(() => void) | null>(null);
+  const entryCloseRef = useRef<(() => boolean) | null>(null);
   const commitBatchRef = useRef<
     | ((
         drafts: DraftEntry[],
@@ -711,27 +737,33 @@ export default function App() {
       ) => void)
     | null
   >(null);
-  useEffect(() => {
-    if (!isOnline || !state.settings.queue.autoSendOnline) return;
-    if (!state.settings.ai.enabled || state.settings.ai.provider !== 'gemini') return;
 
-    const processPending = async () => {
+  const processSingleQueueItem = useCallback(
+    async (target: QueueItem) => {
+      if (queueSyncingRef.current.has(target.id)) return;
       const current = stateRef.current;
-      const target = current.queue.find(
-        (q) =>
-          q.status === 'waiting' &&
-          !q.savedDrafts?.length &&
-          (q.mediaKey || q.mediaPreview || q.transcript) &&
-          !queueSyncingRef.current.has(q.id)
-      );
-      if (!target) return;
+      if (!canProcessQueueWithAI(current.settings.ai, isOnline)) return;
+
+      const controller = new AbortController();
       queueSyncingRef.current.add(target.id);
+      queueAbortMapRef.current.set(target.id, controller);
+
       setState((prev) => ({
         ...prev,
-        queue: prev.queue.map((q) => (q.id === target.id ? { ...q, status: 'sending' as const } : q)),
+        queue: prev.queue.map((q) =>
+          q.id === target.id ? { ...q, status: 'sending' as const, lastError: undefined } : q
+        ),
       }));
+
       try {
         const mediaUrl = target.mediaPreview || (target.mediaKey ? await getMediaBlob(target.mediaKey) : null);
+        const targetBooks = getBooks(current.settings, current.settings.language);
+        const fallbackScope =
+          target.scope && targetBooks.some((b) => b.id === target.scope)
+            ? target.scope
+            : targetBooks.some((b) => b.id === activeBookRef.current)
+            ? activeBookRef.current
+            : targetBooks[0]?.id || 'shop';
         const aiRes = await parseCaptureWithAI({
           kind: target.kind,
           dataUrl: mediaUrl || undefined,
@@ -739,11 +771,28 @@ export default function App() {
           lang: current.settings.language,
           entryLang: current.settings.khataEntryLanguage || 'ne',
           aiSettings: current.settings.ai,
+          currencyCode: current.settings.currencyCode,
+          currencySymbol: current.settings.currencySymbol,
+          availableBooks: targetBooks,
+          defaultScope: fallbackScope,
+          signal: controller.signal,
+          timeoutMs: 35_000,
         });
+
+        if (aiRes.aborted) {
+          setState((prev) => ({
+            ...prev,
+            queue: prev.queue.map((q) => (q.id === target.id ? { ...q, status: 'waiting' as const } : q)),
+          }));
+          return;
+        }
+
         if (aiRes.entries.length > 0) {
           const drafts: DraftEntry[] = aiRes.entries.map((d, idx) => ({
             ...d,
             draftId: d.draftId || `qd_${Date.now()}_${idx}`,
+            scope: d.scope || fallbackScope,
+            note: d.note || aiRes.transcript || target.transcript || target.label,
             receiptId: target.mediaKey || d.receiptId,
           }));
           const ai = current.settings.ai;
@@ -767,7 +816,9 @@ export default function App() {
                   ? {
                       ...q,
                       status: 'waiting' as const,
+                      lastError: undefined,
                       label: aiRes.reply || drafts[0]?.note || q.label,
+                      transcript: aiRes.transcript || q.transcript,
                       savedDrafts: drafts,
                       reviewReply: aiRes.reply,
                     }
@@ -775,37 +826,96 @@ export default function App() {
               ),
             }));
           }
-        } else {
-          setState((prev) => ({
-            ...prev,
-            queue: prev.queue.map((q) => (q.id === target.id ? computeNextQueueState(q, false) : q)),
-          }));
+          return;
         }
-      } catch {
+
+        const errMsg = aiRes.timedOut
+          ? s.aiTimedOutMsg
+          : aiRes.failed
+          ? aiRes.error || s.aiNoEntriesFound
+          : s.aiNoEntriesFound;
+
         setState((prev) => ({
           ...prev,
-          queue: prev.queue.map((q) => (q.id === target.id ? computeNextQueueState(q, false) : q)),
+          queue: prev.queue.map((q) =>
+            q.id === target.id
+              ? {
+                  ...computeNextQueueState(q, true, errMsg),
+                  transcript: aiRes.transcript || q.transcript,
+                }
+              : q
+          ),
+        }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.slice(0, 120) : s.aiNoEntriesFound;
+        setState((prev) => ({
+          ...prev,
+          queue: prev.queue.map((q) => (q.id === target.id ? computeNextQueueState(q, true, msg) : q)),
         }));
       } finally {
+        queueAbortMapRef.current.delete(target.id);
         queueSyncingRef.current.delete(target.id);
+      }
+    },
+    [isOnline, s.aiNoEntriesFound, s.aiTimedOutMsg]
+  );
+
+  const waitingQueueCount = state.queue.filter(
+    (q) =>
+      !q.savedDrafts?.length &&
+      (q.status === 'waiting' || q.status === 'retrying') &&
+      Boolean(q.mediaKey || q.mediaPreview || q.transcript?.trim())
+  ).length;
+
+  useEffect(() => {
+    if (!isOnline || !state.settings.queue.autoSendOnline || state.settings.queue.paused) return;
+    if (!canProcessQueueWithAI(state.settings.ai, isOnline)) return;
+
+    let cancelled = false;
+    const drainQueue = async () => {
+      while (!cancelled) {
+        const current = stateRef.current;
+        if (!current.settings.queue.autoSendOnline || current.settings.queue.paused) break;
+        const target = current.queue.find(
+          (q) =>
+            !queueSyncingRef.current.has(q.id) &&
+            shouldAutoProcessQueueItem(q, {
+              isOnline,
+              autoSendOnline: current.settings.queue.autoSendOnline,
+              paused: current.settings.queue.paused,
+              now: Date.now(),
+            })
+        );
+        if (!target) break;
+        await processSingleQueueItem(target);
       }
     };
 
-    void processPending();
-    const intervalMs = Math.max(15_000, (state.settings.queue.timerMinutes || 5) * 60_000);
+    void drainQueue();
     const id = window.setInterval(() => {
-      void processPending();
-    }, intervalMs);
-    return () => window.clearInterval(id);
+      void drainQueue();
+    }, 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
   }, [
     isOnline,
+    waitingQueueCount,
     state.settings.queue.autoSendOnline,
-    state.settings.queue.timerMinutes,
+    state.settings.queue.paused,
     state.settings.ai.enabled,
     state.settings.ai.provider,
+    state.settings.ai.apiKey,
+    state.settings.ai.model,
+    state.settings.ai.photoModel,
+    state.settings.ai.audioModel,
+    state.settings.ai.backupEnabled,
+    state.settings.ai.backupProvider,
+    state.settings.ai.backupApiKey,
     state.settings.khataEntryLanguage,
     state.settings.language,
-    state.queue.length,
+    processSingleQueueItem,
   ]);
 
   const navigate = useCallback((next: AppRoute) => {
@@ -844,9 +954,16 @@ export default function App() {
         return;
       }
       if (entryModal) {
-        setEntryModal(null);
-        setEditingBatchIndex(null);
-        setActiveQueueReviewId(null);
+        if (entryCloseRef.current) {
+          const stayedOpen = entryCloseRef.current();
+          if (stayedOpen) {
+            window.history.pushState({ dkOverlay: 1 }, '', window.location.hash || '#home');
+          }
+        } else {
+          setEntryModal(null);
+          setEditingBatchIndex(null);
+          setActiveQueueReviewId(null);
+        }
         return;
       }
       if (reviewBatch) {
@@ -855,7 +972,11 @@ export default function App() {
         return;
       }
       if (captureKind) {
-        setCaptureKind(null);
+        if (captureCloseRef.current) {
+          captureCloseRef.current();
+        } else {
+          setCaptureKind(null);
+        }
         return;
       }
       if (showNotifs) {
@@ -875,13 +996,16 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   });
 
-  // Escape key closes non-form overlay sheets cleanly
+  // Escape key closes non-form overlay sheets cleanly (saving any live recording/draft first)
   useEffect(() => {
     if (!showNotifs && !captureKind) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (showNotifs) setShowNotifs(false);
-      else if (captureKind) setCaptureKind(null);
+      else if (captureKind) {
+        if (captureCloseRef.current) captureCloseRef.current();
+        else setCaptureKind(null);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -1997,6 +2121,8 @@ export default function App() {
           entries={state.entries}
           queue={state.queue}
           settings={state.settings}
+          activeBook={safeActiveBook}
+          onSelectBook={setActiveBook}
           unreadNotifications={unreadCount}
           isOnline={isOnline}
           onNavigate={navigate}
@@ -2026,6 +2152,8 @@ export default function App() {
           budgets={state.budgets}
           goals={state.goals}
           queueCount={state.queue.length}
+          books={appBooks}
+          activeBook={safeActiveBook}
           lang={state.settings.language}
           isDark={currentIsDark}
           initialTab={route.tab}
@@ -2045,19 +2173,24 @@ export default function App() {
           state={state}
           aiBusy={aiBusy}
           interruptedPrompt={interruptedChat}
-          onSendMessage={(clean, imgData, receiptId) => {
+          onSendMessage={(clean, imgData, receiptId, bookScope, audio) => {
             void (async () => {
               if (aiAbortRef.current) aiAbortRef.current.abort();
               const controller = new AbortController();
               aiAbortRef.current = controller;
               const current = stateRef.current;
               const curStrings = getStrings(current.settings.language);
+              const chosenBook = bookScope || activeBookRef.current;
+              const userMsgId = `m_u_${Date.now()}`;
               const userMsg: AIMessage = {
-                id: `m_u_${Date.now()}`,
+                id: userMsgId,
                 role: 'user',
-                text: clean || curStrings.aiPhotoAttached,
+                text: clean || (audio ? curStrings.aiVoiceRecorded : curStrings.aiPhotoAttached),
                 imagePreview: imgData || undefined,
                 imageMediaKey: receiptId,
+                audioPreview: audio?.dataUrl || undefined,
+                audioMediaKey: audio?.mediaKey,
+                audioMimeType: audio?.mimeType,
                 receiptId,
                 createdAt: Date.now(),
               };
@@ -2072,15 +2205,27 @@ export default function App() {
                 // ignore storage errors
               }
 
-              const historySnapshot = [...current.aiMessages, userMsg]
-                .slice(-14)
-                .map((m) => ({ role: m.role, text: m.text }));
+              // Pass full active running chat context (New Chat resets state.aiMessages to [])
+              const historySnapshot = [...current.aiMessages, userMsg].map((m) => ({
+                role: m.role,
+                text: m.text,
+              }));
+              const hasMedia = Boolean(imgData || audio?.dataUrl);
               const res = await runKhataAssistant(
                 clean,
                 current,
-                imgData ? { imageDataUrl: imgData, receiptId } : undefined,
+                hasMedia
+                  ? {
+                      imageDataUrl: imgData || undefined,
+                      receiptId,
+                      audioDataUrl: audio?.dataUrl,
+                      audioMediaKey: audio?.mediaKey,
+                      audioMimeType: audio?.mimeType,
+                    }
+                  : undefined,
                 historySnapshot,
-                controller.signal
+                controller.signal,
+                chosenBook
               );
 
               try {
@@ -2101,6 +2246,7 @@ export default function App() {
               const draftsWithMedia = (res.pendingEntries || []).map((d, idx) => ({
                 ...d,
                 draftId: d.draftId || `d_${Date.now()}_${idx}`,
+                scope: d.scope || chosenBook,
                 receiptId: d.receiptId || receiptId,
               }));
               const hasDrafts = draftsWithMedia.length > 0;
@@ -2121,7 +2267,17 @@ export default function App() {
                 forecast: res.forecast,
                 whatIf: res.whatIf,
               };
-              setState((prev) => ({ ...prev, aiMessages: [...prev.aiMessages, assistantMsg] }));
+              setState((prev) => ({
+                ...prev,
+                aiMessages: [
+                  ...prev.aiMessages.map((m) =>
+                    m.id === userMsgId && !clean && audio && res.transcript
+                      ? { ...m, text: res.transcript }
+                      : m
+                  ),
+                  assistantMsg,
+                ],
+              }));
 
               if (shouldAutoSave) {
                 commitBatchEntries(draftsWithMedia, 'ai', { aiMsgId: msgId, openCopy: false });
@@ -2155,6 +2311,7 @@ export default function App() {
             const controller = new AbortController();
             aiAbortRef.current = controller;
             const current = stateRef.current;
+            const chosenBook = activeBookRef.current;
             const userMsg: AIMessage = {
               id: `m_u_${Date.now()}`,
               role: 'user',
@@ -2164,22 +2321,35 @@ export default function App() {
             setState((prev) => ({ ...prev, aiMessages: [...prev.aiMessages, userMsg] }));
             setAiBusy(true);
             void (async () => {
-              const historySnapshot = [...current.aiMessages, userMsg]
-                .slice(-14)
-                .map((m) => ({ role: m.role, text: m.text }));
-              const res = await runKhataAssistant(prompt, current, undefined, historySnapshot, controller.signal);
+              const historySnapshot = [...current.aiMessages, userMsg].map((m) => ({
+                role: m.role,
+                text: m.text,
+              }));
+              const res = await runKhataAssistant(
+                prompt,
+                current,
+                undefined,
+                historySnapshot,
+                controller.signal,
+                chosenBook
+              );
               if (aiAbortRef.current === controller) {
                 aiAbortRef.current = null;
                 setAiBusy(false);
               }
               if (res.aborted || controller.signal.aborted) return;
+              const draftsWithScope = (res.pendingEntries || []).map((d, idx) => ({
+                ...d,
+                draftId: d.draftId || `d_${Date.now()}_${idx}`,
+                scope: d.scope || chosenBook,
+              }));
               const assistantMsg: AIMessage = {
                 id: `m_a_${Date.now()}`,
                 role: 'assistant',
                 text: res.reply,
                 createdAt: Date.now(),
-                pendingEntries: res.pendingEntries && res.pendingEntries.length > 0 ? res.pendingEntries : undefined,
-                entriesStatus: res.pendingEntries && res.pendingEntries.length > 0 ? 'pending' : undefined,
+                pendingEntries: draftsWithScope.length > 0 ? draftsWithScope : undefined,
+                entriesStatus: draftsWithScope.length > 0 ? 'pending' : undefined,
                 forecast: res.forecast,
                 whatIf: res.whatIf,
               };
@@ -2325,6 +2495,7 @@ export default function App() {
       {route.name === 'history' && (
         <HistoryScreen
           entries={state.entries}
+          books={appBooks}
           lang={state.settings.language}
           canUndo={canUndo}
           canRedo={canRedo}
@@ -2380,6 +2551,8 @@ export default function App() {
           entries={state.entries}
           openingBalance={state.settings.openingBalance}
           shopName={state.settings.shopName}
+          books={appBooks}
+          activeBook={safeActiveBook}
           lang={state.settings.language}
           khataEntryLanguage={state.settings.khataEntryLanguage || 'ne'}
           highlightId={route.highlightId}
@@ -2404,14 +2577,60 @@ export default function App() {
         <QueueScreen
           items={state.queue}
           lang={state.settings.language}
+          paused={Boolean(state.settings.queue.paused)}
+          onTogglePause={() => {
+            const nextPaused = !stateRef.current.settings.queue.paused;
+            if (nextPaused) {
+              for (const ctrl of queueAbortMapRef.current.values()) {
+                ctrl.abort();
+              }
+              queueAbortMapRef.current.clear();
+            }
+            setState((prev) => ({
+              ...prev,
+              queue: nextPaused
+                ? prev.queue.map((q) => (q.status === 'sending' ? { ...q, status: 'waiting' as const } : q))
+                : prev.queue.map((q) =>
+                    q.status === 'retrying' ? { ...q, status: 'waiting' as const, nextRetryAt: undefined } : q
+                  ),
+              settings: {
+                ...prev.settings,
+                queue: {
+                  ...prev.settings.queue,
+                  paused: nextPaused,
+                },
+              },
+            }));
+          }}
+          onStopProcessing={(id) => {
+            const ctrl = queueAbortMapRef.current.get(id);
+            if (ctrl) {
+              ctrl.abort();
+              queueAbortMapRef.current.delete(id);
+            }
+            queueSyncingRef.current.delete(id);
+            setState((prev) => ({
+              ...prev,
+              queue: prev.queue.map((q) => (q.id === id ? { ...q, status: 'waiting' as const } : q)),
+            }));
+          }}
           onBack={() => navigate({ name: 'home' })}
           onRetry={(id) =>
             setState((prev) => ({
               ...prev,
-              queue: prev.queue.map((q) => (q.id === id ? { ...q, status: 'waiting', attempts: 0 } : q)),
+              queue: prev.queue.map((q) =>
+                q.id === id
+                  ? { ...q, status: 'waiting' as const, attempts: 0, nextRetryAt: undefined, lastError: undefined }
+                  : q
+              ),
             }))
           }
           onDelete={async (id) => {
+            const ctrl = queueAbortMapRef.current.get(id);
+            if (ctrl) {
+              ctrl.abort();
+              queueAbortMapRef.current.delete(id);
+            }
             const target = stateRef.current.queue.find((q) => q.id === id);
             const binRecords: DeletedEntryRecord[] = [];
             if (target?.savedDrafts && target.savedDrafts.length > 0) {
@@ -2469,33 +2688,52 @@ export default function App() {
               !document.hidden;
 
             if (
-              mediaUrl &&
-              isOnline &&
-              stateRef.current.settings.ai.enabled &&
-              stateRef.current.settings.ai.provider === 'gemini'
+              (mediaUrl || item.transcript) &&
+              canProcessQueueWithAI(stateRef.current.settings.ai, isOnline)
             ) {
+              const currentSettings = stateRef.current.settings;
+              const targetBooks = getBooks(currentSettings, currentSettings.language);
+              const fallbackScope =
+                item.scope && targetBooks.some((b) => b.id === item.scope)
+                  ? item.scope
+                  : targetBooks.some((b) => b.id === activeBookRef.current)
+                  ? activeBookRef.current
+                  : targetBooks[0]?.id || 'shop';
               const aiRes = await parseCaptureWithAI({
                 kind: item.kind,
-                dataUrl: mediaUrl,
+                dataUrl: mediaUrl || undefined,
                 text: item.transcript || undefined,
-                lang: stateRef.current.settings.language,
-                entryLang: stateRef.current.settings.khataEntryLanguage || 'ne',
-                aiSettings: stateRef.current.settings.ai,
+                lang: currentSettings.language,
+                entryLang: currentSettings.khataEntryLanguage || 'ne',
+                aiSettings: currentSettings.ai,
+                currencyCode: currentSettings.currencyCode,
+                currencySymbol: currentSettings.currencySymbol,
+                availableBooks: targetBooks,
+                defaultScope: fallbackScope,
+                timeoutMs: 35_000,
               });
               if (aiRes.entries.length > 0) {
                 const parsedDrafts = aiRes.entries.map((d, idx) => ({
                   ...d,
                   draftId: d.draftId || `qd_${Date.now()}_${idx}`,
+                  scope: d.scope || fallbackScope,
+                  note: d.note || aiRes.transcript || item.transcript || item.label,
                   receiptId: item.mediaKey || d.receiptId,
                 }));
-                // Always save parsed drafts into the queue item so nothing is ever lost
                 setState((prev) => ({
                   ...prev,
                   queue: prev.queue.map((q) =>
-                    q.id === item.id ? { ...q, savedDrafts: parsedDrafts, reviewReply: aiRes.reply } : q
+                    q.id === item.id
+                      ? {
+                          ...q,
+                          lastError: undefined,
+                          transcript: aiRes.transcript || q.transcript,
+                          savedDrafts: parsedDrafts,
+                          reviewReply: aiRes.reply,
+                        }
+                      : q
                   ),
                 }));
-                // Never pop modal over Home or idle/hidden phone!
                 if (!stillViewingQueue()) return;
                 setActiveQueueReviewId(null);
                 openReviewBatch({
@@ -2507,12 +2745,20 @@ export default function App() {
                 });
                 return;
               }
+              if (aiRes.failed || aiRes.timedOut) {
+                const msg = aiRes.timedOut ? s.aiTimedOutMsg : aiRes.error || s.aiNoEntriesFound;
+                setState((prev) => ({
+                  ...prev,
+                  queue: prev.queue.map((q) => (q.id === item.id ? { ...q, lastError: msg } : q)),
+                }));
+                showToast(msg);
+              }
             }
             if (!stillViewingQueue()) return;
             setEntryModal({
               prefill: item.parsedDraft
                 ? { ...item.parsedDraft, receiptId: item.parsedDraft.receiptId || item.mediaKey }
-                : { note: item.label, receiptId: item.mediaKey },
+                : { note: item.transcript || item.label, receiptId: item.mediaKey },
               source: item.kind,
               isReviewMode: true,
             });
@@ -2522,56 +2768,19 @@ export default function App() {
               showToast(s.offlineNote);
               return;
             }
+            if (!canProcessQueueWithAI(stateRef.current.settings.ai, isOnline)) {
+              showToast(s.aiKeyOwnHint);
+              return;
+            }
             const waiting = stateRef.current.queue.filter(
-              (q) => !q.savedDrafts?.length && q.status !== 'sending' && (q.mediaKey || q.mediaPreview || q.transcript)
+              (q) =>
+                !q.savedDrafts?.length &&
+                q.status !== 'sending' &&
+                Boolean(q.mediaKey || q.mediaPreview || q.transcript?.trim())
             );
             for (const target of waiting) {
-              setState((prev) => ({
-                ...prev,
-                queue: prev.queue.map((q) => (q.id === target.id ? { ...q, status: 'sending' as const } : q)),
-              }));
-              try {
-                const mediaUrl = target.mediaPreview || (target.mediaKey ? await getMediaBlob(target.mediaKey) : null);
-                const aiRes = await parseCaptureWithAI({
-                  kind: target.kind,
-                  dataUrl: mediaUrl || undefined,
-                  text: target.transcript || undefined,
-                  lang: stateRef.current.settings.language,
-                  entryLang: stateRef.current.settings.khataEntryLanguage || 'ne',
-                  aiSettings: stateRef.current.settings.ai,
-                });
-                if (aiRes.entries.length > 0) {
-                  const drafts = aiRes.entries.map((d, idx) => ({
-                    ...d,
-                    draftId: d.draftId || `qd_${Date.now()}_${idx}`,
-                    receiptId: target.mediaKey || d.receiptId,
-                  }));
-                  setState((prev) => ({
-                    ...prev,
-                    queue: prev.queue.map((q) =>
-                      q.id === target.id
-                        ? {
-                            ...q,
-                            status: 'waiting' as const,
-                            label: aiRes.reply || drafts[0]?.note || q.label,
-                            savedDrafts: drafts,
-                            reviewReply: aiRes.reply,
-                          }
-                        : q
-                    ),
-                  }));
-                } else {
-                  setState((prev) => ({
-                    ...prev,
-                    queue: prev.queue.map((q) => (q.id === target.id ? computeNextQueueState(q, false) : q)),
-                  }));
-                }
-              } catch {
-                setState((prev) => ({
-                  ...prev,
-                  queue: prev.queue.map((q) => (q.id === target.id ? computeNextQueueState(q, false) : q)),
-                }));
-              }
+              if (stateRef.current.settings.queue.paused) break;
+              await processSingleQueueItem(target);
             }
           }}
         />
@@ -2624,6 +2833,7 @@ export default function App() {
           source={reviewBatch.source}
           reply={reviewBatch.reply}
           receiptId={reviewBatch.receiptId}
+          books={appBooks}
           lang={state.settings.language}
           khataEntryLanguage={state.settings.khataEntryLanguage || 'ne'}
           aiEnabled={Boolean(state.settings.ai.enabled && buildProviderChain(state.settings.ai).length > 0)}
@@ -2679,11 +2889,14 @@ export default function App() {
           lastEntry={lastEntry}
           templates={state.templates}
           knownCustomers={knownCustomers}
+          books={appBooks}
+          defaultScope={safeActiveBook}
           lang={state.settings.language}
           khataEntryLanguage={state.settings.khataEntryLanguage || 'ne'}
           onSave={handleSaveEntry}
           onDelete={editingBatchIndex === null ? (entry) => requestDeleteEntry(entry, 'manual') : undefined}
           onDuplicate={editingBatchIndex === null ? handleDuplicateEntry : undefined}
+          requestCloseRef={entryCloseRef}
           onClose={() => {
             setEntryModal(null);
             setEditingBatchIndex(null);
@@ -2700,6 +2913,23 @@ export default function App() {
           khataEntryLanguage={state.settings.khataEntryLanguage || 'ne'}
           isOnline={isOnline}
           aiSettings={state.settings.ai}
+          books={appBooks}
+          defaultScope={safeActiveBook}
+          currencyCode={state.settings.currencyCode}
+          currencySymbol={state.settings.currencySymbol}
+          onScopeChange={setActiveBook}
+          saveAndCloseRef={captureCloseRef}
+          onOpenManual={(noteText, rcptId, src, scope) => {
+            setEntryModal({
+              prefill: {
+                note: noteText || undefined,
+                receiptId: rcptId || undefined,
+                scope: scope || safeActiveBook,
+              },
+              source: src || captureKind,
+              isReviewMode: true,
+            });
+          }}
           onQueueAdd={(item, toastMessage) => {
             setState((prev) => ({
               ...prev,

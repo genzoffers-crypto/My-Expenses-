@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Loader2, Mic, Pencil, Send, Sparkles, Trash2, X } from 'lucide-react';
-import type { AISettings, DraftEntry, EntrySource, Language } from '../types';
+import type { AISettings, CustomBook, DraftEntry, EntrySource, Language } from '../types';
 import { editDraftsWithAI } from '../utils/aiClient';
 import { formatBsShort, formatNumber, formatRupees, getTodayBS } from '../utils/bsCalendar';
 import { getStrings } from '../utils/i18n';
@@ -13,6 +13,7 @@ export function MultiEntryReviewSheet({
   source,
   reply,
   receiptId,
+  books,
   lang,
   khataEntryLanguage,
   aiEnabled,
@@ -27,6 +28,7 @@ export function MultiEntryReviewSheet({
   source: EntrySource;
   reply?: string;
   receiptId?: string;
+  books?: CustomBook[];
   lang: Language;
   khataEntryLanguage: Language;
   aiEnabled: boolean;
@@ -264,7 +266,8 @@ export function MultiEntryReviewSheet({
                               </span>
                             )}
                             <span className="text-[10px] text-[#5E5E66] dark:text-[#A1A1AA]">
-                              {draft.scope === 'home' ? ks.homeScope : ks.shop}
+                              {(books && books.find((b) => b.id === draft.scope)?.name) ||
+                                (draft.scope === 'home' ? ks.homeScope : ks.shop)}
                             </span>
                             <div className="flex items-center gap-1 ml-auto">
                               <button

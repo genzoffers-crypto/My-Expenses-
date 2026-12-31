@@ -15,7 +15,7 @@ import {
   Undo2,
   Users,
 } from 'lucide-react';
-import type { BookScope, EntryType, Language, LedgerEntry, PaymentMode } from '../types';
+import type { BookScope, CustomBook, EntryType, Language, LedgerEntry, PaymentMode } from '../types';
 import {
   bsKey,
   formatBsDate,
@@ -70,7 +70,7 @@ export function UdhariScreen({
 
   if (active) {
     const personDisplay = localizeText(active.personName, lang);
-    const shareText = `${personDisplay} — ${s.udhariTitle}\n${
+    const shareText = `${personDisplay} (${s.udhariTitle})\n${
       active.netOwedToMe >= 0 ? s.youWillGet : s.youWillGive
     }: ${formatRupees(Math.abs(active.netOwedToMe), lang)}\n${active.entries
       .slice(0, 10)
@@ -314,6 +314,7 @@ export function UdhariScreen({
 // 2. Full History & Search Screen (grouped by day with subtotals & sort)
 export function HistoryScreen({
   entries,
+  books,
   lang,
   canUndo = false,
   canRedo = false,
@@ -328,6 +329,7 @@ export function HistoryScreen({
   onDuplicate,
 }: {
   entries: LedgerEntry[];
+  books?: CustomBook[];
   lang: Language;
   canUndo?: boolean;
   canRedo?: boolean;
@@ -342,6 +344,13 @@ export function HistoryScreen({
   onDuplicate: (entry: LedgerEntry) => void;
 }) {
   const s = getStrings(lang);
+  const bookList: CustomBook[] =
+    books && books.length > 0
+      ? books
+      : [
+          { id: 'shop', name: s.shop, isDefault: true },
+          { id: 'home', name: s.homeScope },
+        ];
   const [query, setQuery] = useState('');
   const [scopeFilter, setScopeFilter] = useState<'all' | BookScope>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | EntryType>('all');
@@ -470,25 +479,27 @@ export function HistoryScreen({
           </div>
 
           <div className="flex items-center gap-2">
-            {(['all', 'shop', 'home'] as const).map((sc) => (
-              <button
-                key={sc}
-                type="button"
-                onClick={() => setScopeFilter(sc)}
-                className={`min-h-[40px] px-3.5 rounded-xl text-[13px] font-semibold border ${
-                  scopeFilter === sc
-                    ? 'bg-[var(--accent-forest)] text-white border-transparent'
-                    : 'bg-[var(--bg-surface)] border-[var(--border-hairline)] text-[var(--text-secondary)]'
-                }`}
-              >
-                {sc === 'all' ? s.filterAll : sc === 'shop' ? s.shop : s.homeScope}
-              </button>
-            ))}
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar min-w-0 flex-1">
+              {([{ id: 'all', label: s.filterAll }, ...bookList.map((b) => ({ id: b.id, label: b.name }))] as const).map((sc) => (
+                <button
+                  key={sc.id}
+                  type="button"
+                  onClick={() => setScopeFilter(sc.id)}
+                  className={`min-h-[40px] px-3.5 rounded-xl text-[13px] font-semibold whitespace-nowrap shrink-0 border ${
+                    scopeFilter === sc.id
+                      ? 'bg-[var(--accent-forest)] text-white border-transparent'
+                      : 'bg-[var(--bg-surface)] border-[var(--border-hairline)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {sc.label}
+                </button>
+              ))}
+            </div>
             <select
               aria-label="Sort"
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
-              className="ml-auto min-h-[40px] px-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[13px] font-semibold"
+              className="shrink-0 min-h-[40px] px-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[13px] font-semibold"
             >
               <option value="newest">{s.sortNewest}</option>
               <option value="oldest">{s.sortOldest}</option>
@@ -696,7 +707,7 @@ export function MonthReportScreen({
   const title = isThirtyDay ? s.report30Title : s.monthReportTitle;
   const periodLabel = isThirtyDay ? s.report30Title : formatBsMonthYear(year, month, lang);
 
-  const shareText = `${shopName} — ${periodLabel}\n${s.totalIncome}: ${formatRupees(stats.income, lang)}\n${s.totalSpent}: ${formatRupees(stats.expense, lang)}\n${s.udhariGiven}: ${formatRupees(stats.udhariGiven, lang)}\n${s.netBalance}: ${formatRupees(stats.net, lang)}\n${s.totalProfit}: ${formatRupees(stats.profit, lang)}`;
+  const shareText = `${shopName} · ${periodLabel}\n${s.totalIncome}: ${formatRupees(stats.income, lang)}\n${s.totalSpent}: ${formatRupees(stats.expense, lang)}\n${s.udhariGiven}: ${formatRupees(stats.udhariGiven, lang)}\n${s.netBalance}: ${formatRupees(stats.net, lang)}\n${s.totalProfit}: ${formatRupees(stats.profit, lang)}`;
 
   const handleExportPng = async () => {
     const blob = await generateMonthSharePng({

@@ -14,7 +14,8 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
-import type { AppRoute, AppSettings, LedgerEntry, MonthlyReportRecord, QueueItem } from '../types';
+import type { AppRoute, AppSettings, BookScope, LedgerEntry, MonthlyReportRecord, QueueItem } from '../types';
+import { getBookName, getBooks, getCurrencyPreset } from '../utils/books';
 import {
   formatBsMonthYear,
   formatPercent,
@@ -46,6 +47,8 @@ export function HomeScreen({
   entries,
   queue,
   settings,
+  activeBook,
+  onSelectBook,
   unreadNotifications,
   isOnline,
   onNavigate,
@@ -59,6 +62,8 @@ export function HomeScreen({
   entries: LedgerEntry[];
   queue: QueueItem[];
   settings: AppSettings;
+  activeBook?: BookScope;
+  onSelectBook?: (bookId: BookScope) => void;
   unreadNotifications: number;
   isOnline: boolean;
   onNavigate: (route: AppRoute) => void;
@@ -71,16 +76,20 @@ export function HomeScreen({
 }) {
   const lang = settings.language;
   const s = getStrings(lang);
+  const books = getBooks(settings, lang);
+  const primaryBookId = books[0]?.id || 'shop';
+  const activeScope = activeBook && books.some((b) => b.id === activeBook) ? activeBook : primaryBookId;
+  const currency = getCurrencyPreset(settings.currencyCode);
   const greeting = getDisplayGreeting(settings);
   const todayAd = getAccountingAdDate();
   const todayBs = getTodayBS();
   const prevMonth = shiftBsMonth(todayBs.year, todayBs.month, -1);
 
-  const monthTotals = getMonthTotals(entries, todayBs.year, todayBs.month, 'shop');
-  const prevTotals = getMonthTotals(entries, prevMonth.year, prevMonth.month, 'shop');
-  const todayTotals = getTodayTotal(entries, todayAd, 'shop');
+  const monthTotals = getMonthTotals(entries, todayBs.year, todayBs.month, activeScope);
+  const prevTotals = getMonthTotals(entries, prevMonth.year, prevMonth.month, activeScope);
+  const todayTotals = getTodayTotal(entries, todayAd, activeScope);
   const cashInHand = getCashInHand(entries, settings.openingBalance);
-  const digital = getDigitalTotals(entries, 'shop');
+  const digital = getDigitalTotals(entries, activeScope);
   const deltaPct = getMonthDeltaPct(monthTotals.income, prevTotals.income);
   const pl = getProfitLossSummary(monthTotals.income, monthTotals.expense);
   const nowMin = parseMinutesHHMM(getCurrentHHMM());
@@ -101,8 +110,8 @@ export function HomeScreen({
       ? `${s.evenLabel} ${formatPercent(0, lang)}`
       : null;
 
-  const topExpenses = getCategoryBreakdown(entries, todayBs.year, todayBs.month, 'shop', 'expense').slice(0, 4);
-  const incomeCurve = getDailyIncomeCurve(entries, todayBs.year, todayBs.month, 'shop');
+  const topExpenses = getCategoryBreakdown(entries, todayBs.year, todayBs.month, activeScope, 'expense').slice(0, 4);
+  const incomeCurve = getDailyIncomeCurve(entries, todayBs.year, todayBs.month, activeScope);
   const recentEntries = [...entries]
     .sort((a, b) => {
       if (a.adDate !== b.adDate) return b.adDate.localeCompare(a.adDate);
@@ -172,7 +181,8 @@ export function HomeScreen({
             {/* Clean Flat Balance Heading (zero capsule / zero pill / zero glass opacity) */}
             <div className="mt-6 flex flex-col items-center text-center">
               <span className="text-[12px] font-semibold tracking-[0.12em] uppercase text-[var(--text-muted)]">
-                NPR
+                {currency.code}
+                {books.length > 2 ? ` · ${getBookName(activeScope, settings, lang)}` : ''}
               </span>
 
               {/* Giant Hero Balance */}
@@ -370,6 +380,28 @@ export function HomeScreen({
               </div>
               <ChevronRight className="w-5 h-5 text-[var(--text-muted)] shrink-0" />
             </button>
+          )}
+
+          {books.length > 2 && onSelectBook && (
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar -mx-1 px-1">
+              {books.map((b) => {
+                const selected = activeScope === b.id;
+                return (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => onSelectBook(b.id)}
+                    className={`min-h-[34px] px-3.5 rounded-lg text-[12.5px] font-semibold whitespace-nowrap shrink-0 border transition-colors ${
+                      selected
+                        ? 'bg-[#18181B] dark:bg-[#F4F4F6] text-white dark:text-[#111113] border-transparent'
+                        : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-hairline)]'
+                    }`}
+                  >
+                    {b.name}
+                  </button>
+                );
+              })}
+            </div>
           )}
 
           {/* SIDE-BY-SIDE 2-Column Split EVEN ON MOBILE (Exact match to home.jpeg!) */}
@@ -572,7 +604,7 @@ export function HomeScreen({
                               todayAd
                             )}
                             {person ? ` · ${person}` : ''}
-                            {entry.scope === 'home' ? ` · ${s.homeScope}` : ''}
+                            {entry.scope !== primaryBookId ? ` · ${getBookName(entry.scope, settings, lang)}` : ''}
                           </p>
                         </div>
                       </div>

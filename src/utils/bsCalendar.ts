@@ -61,11 +61,31 @@ export function formatNumber(n: number, lang: Language): string {
   return lang === 'en' ? signed : toDevanagariDigits(signed);
 }
 
-// Strict currency rule: "रु १,०००" — never "Rs", never "RS", never "रु रु"
+let activeCurrencyCode = 'NPR';
+let activeCurrencySymbol = 'रु';
+
+export function setActiveCurrency(code?: string, symbol?: string): void {
+  activeCurrencyCode = (code || 'NPR').trim() || 'NPR';
+  activeCurrencySymbol = (symbol || 'रु').trim() || 'रु';
+}
+
+export function getActiveCurrencyCode(): string {
+  return activeCurrencyCode;
+}
+
+export function getActiveCurrencySymbol(): string {
+  return activeCurrencySymbol;
+}
+
+// Strict default currency rule: "रु १,०००" for NPR — or selected global currency symbol ($, ₹, €, etc.)
 export function formatRupees(amount: number, lang: Language, showSign = false): string {
   const rounded = Math.round(amount);
   const absStr = formatNumber(Math.abs(rounded), lang);
-  const prefix = lang === 'en' ? 'रु ' : 'रु ';
+  const prefix = activeCurrencySymbol.length <= 2 && /^[रु₹$€£¥]/.test(activeCurrencySymbol)
+    ? activeCurrencySymbol === 'रु'
+      ? 'रु '
+      : activeCurrencySymbol
+    : `${activeCurrencySymbol} `;
   if (showSign && rounded > 0) return `+${prefix}${absStr}`;
   if (rounded < 0) return `-${prefix}${absStr}`;
   return `${prefix}${absStr}`;

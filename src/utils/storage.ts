@@ -21,7 +21,11 @@ export function getStorageKeyForUser(uid?: string | null): string {
 
 export function stripInlineChatImages(state: AppStateData): AppStateData {
   const stripMsgs = (msgs: AppStateData['aiMessages']) =>
-    msgs.map((m) => (m.imagePreview ? { ...m, imagePreview: undefined } : m));
+    msgs.map((m) =>
+      m.imagePreview || m.audioPreview
+        ? { ...m, imagePreview: undefined, audioPreview: undefined }
+        : m
+    );
   return {
     ...state,
     aiMessages: stripMsgs(state.aiMessages || []),
@@ -95,6 +99,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     autoSendOnline: true,
     timerMinutes: 5,
     autoSaveClear: false,
+    paused: false,
   },
   reminders: {
     dailyEnabled: true,
